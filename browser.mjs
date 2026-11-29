@@ -5,15 +5,16 @@
 // "turnstile verification failed"）。真人用自己的浏览器点一下就绕开了。
 //
 // 做法与社区插件（opencode-agnes-auth 等）一致：
-//   1. 用独立的 user-data-dir 起一个浏览器窗口，打开登录页；
+//   1. 每次用全新的临时 user-data-dir 起一个浏览器窗口，打开登录页；
 //   2. 用户在窗口里正常登录；
 //   3. 插件轮询页面里的 localStorage，拿到 auth_token / refresh_token；
 //   4. 关掉浏览器，把令牌交给 magpie。
 //
-// 独立 profile 会持久化在磁盘上，所以第二次登录通常不用再输密码。
+// 不复用旧 profile，避免添加账号时直接接收上次的令牌；关闭时清理本次目录。
 
 import { spawn } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync } from "node:fs"
+import { rm } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -242,7 +243,7 @@ export async function waitForBrowserSession(
 
 export async function openBrowserSession(
   url,
-  { targetPrefix = "https://xingchiapi.com/", profileDir = browserProfileDir() } = {},
+  { targetPrefix = "https://xingchiapi.com/", profileDir: profileRoot = browserProfileDir() } = {},
 ) {
   const browser = findBrowser()
   if (!browser) {
@@ -251,7 +252,8 @@ export async function openBrowserSession(
     )
   }
   const port = await freePort()
-  mkdirSync(profileDir, { recursive: true, mode: 0o700 })
+  mkdirSync(profileRoot, { recursive: true, mode: 0o700 })
+  const profileDir = mkdtempSync(join(profileRoot, "login-"))
   try {
     chmodSync(profileDir, 0o700)
   } catch {}
@@ -318,6 +320,12 @@ export async function openBrowserSession(
           child.kill("SIGKILL")
         } catch {}
         await waitForExit(child, 1000)
+      }
+      try {
+        // Windows 的浏览器子进程可能稍晚释放文件；只删除本次创建的目录。
+        await rm(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+      } catch {
+        // 清理失败不覆盖登录结果；后续登录仍会创建全新的目录。
       }
     })()
     return closing
