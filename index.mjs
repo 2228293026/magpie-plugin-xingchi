@@ -136,7 +136,7 @@ function panelUrl(panelBase, path) {
 // 面板响应统一包一层 { code: 0, message: "success", data: {...} }，
 // 错误则是 { code, message, reason? }。这里统一拆成 { status, ok, data, reason, message }。
 async function panelRequest(panelBase, path, options = {}) {
-  const { token, method = "GET", body, ua } = options
+  const { token, method = "GET", body, ua, signal } = options
   const headers = { accept: "application/json" }
   if (token) headers.authorization = `Bearer ${token}`
   if (ua) headers["user-agent"] = ua
@@ -147,7 +147,7 @@ async function panelRequest(panelBase, path, options = {}) {
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     // 面板挂了就当没有，不能把宿主的额度查询一起拖死
-    signal: AbortSignal.timeout(10000),
+    signal: signal ?? AbortSignal.timeout(10000),
   })
 
   const text = await res.text()
@@ -181,13 +181,14 @@ function extractList(data) {
 }
 
 // 用 refresh_token 换一个新的面板会话。
-async function refreshPanelSession(panelBase, refreshToken, ua) {
+async function refreshPanelSession(panelBase, refreshToken, ua, signal) {
   if (!refreshToken) return null
   try {
     const res = await panelRequest(panelBase, "/auth/refresh", {
       method: "POST",
       body: { refresh_token: refreshToken },
       ua,
+      signal,
     })
     if (!res.ok) return null
     const data = res.data ?? {}
@@ -880,35 +881,53 @@ async function browserAuthorize({ panelBase, userAgent }) {
   }
 }
 
-// 读今天的签到状态，给账号卡片做一个 aside 窗口（不影响路由）。
-async function readCheckinWindow(auth, panelBase, ua) {
+// 面板数据只用于账号卡片展示，不参与路由。
+async function readPanelUsageWindows(input, auth, panelBase, ua) {
   const token = String(panelTokenOf(auth) ?? "").trim()
-  if (!token) return null
-  try {
-    const res = await panelRequest(panelBase, "/user/checkin", { token, ua })
-    if (!res.ok) return null
-    const status = res.data ?? {}
-    if (status.enabled === false) return null
-    const total = typeof status.total_count === "number" ? status.total_count : 0
-    const next = typeof status.next_claim_at === "string" ? status.next_claim_at : ""
-    if (status.claimed_today === true) {
-      return {
+  if (!token) return []
+
+  // 网关用量请求最多 15 秒；面板读取和续期共享 3 秒，给宿主的 20 秒上限留余量。
+  const signal = AbortSignal.timeout(3000)
+  const read = (path, token) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
+  let [checkin, profile] = await Promise.all([
+    read("/user/checkin", token),
+    read("/user/profile", token),
+  ])
+  if (profile?.status === 401 && !signal.aborted) {
+    const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
+    if (renewed) {
+      await persistPanelSession(input, auth, renewed)
+      const [nextCheckin, nextProfile] = await Promise.all([
+        checkin?.ok ? checkin : read("/user/checkin", renewed.accessToken),
+        read("/user/profile", renewed.accessToken),
+      ])
+      checkin = nextCheckin
+      profile = nextProfile
+    }
+  }
+
+  const windows = []
+  if (checkin?.ok) {
+    const status = checkin.data ?? {}
+    if (status.enabled !== false) {
+      const total = typeof status.total_count === "number" ? status.total_count : 0
+      const amount = typeof status.amount === "number" ? status.amount : 0
+      const next = typeof status.next_claim_at === "string" ? status.next_claim_at : ""
+      windows.push({
         name: "每日签到",
-        display: `今日已签到 · 累计 ${total} 次`,
+        display: status.claimed_today === true
+          ? `今日已签到 · 累计 ${total} 次`
+          : `今日可签到 · 奖励 ${amount} 额度`,
         ...(next ? { resetsAt: next } : {}),
         aside: true,
-      }
+      })
     }
-    const amount = typeof status.amount === "number" ? status.amount : 0
-    return {
-      name: "每日签到",
-      display: `今日可签到 · 奖励 ${amount} 额度`,
-      ...(next ? { resetsAt: next } : {}),
-      aside: true,
-    }
-  } catch {
-    return null
   }
+  const dedicated = profile?.ok ? Number(profile.data?.dedicated_balance) : NaN
+  if (Number.isFinite(dedicated)) {
+    windows.push({ name: "专属额度", display: `${dedicated.toFixed(2)} 额度`, aside: true })
+  }
+  return windows
 }
 
 // 三种登录方式下凭据存放的位置不一样，这里统一读出来：
@@ -1187,9 +1206,7 @@ export const XingchiPlugin = async (input, options) => {
             windows.push({ name: "今日消费", display: bits.join(" · "), aside: true })
           }
 
-          // 4) 今天的签到状态（aside 窗口不参与路由）
-          const checkinWindow = await readCheckinWindow(auth, panelBase, ua)
-          if (checkinWindow) windows.push(checkinWindow)
+          windows.push(...await readPanelUsageWindows(input, auth, panelBase, ua))
 
           const out = { plan: u?.planName ?? u?.mode ?? null, windows }
 

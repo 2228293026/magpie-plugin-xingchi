@@ -778,6 +778,137 @@ test("usage 钩子认新版 /v1/usage：顶层余额 + 余额窗口 + 今日消�
   }
 })
 
+test("账号用量卡片显示各自的专属额度", async () => {
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const path = new URL(String(url)).pathname
+      if (path.endsWith("/v1/usage")) {
+        return Response.json({ balance: 20, remaining: 20, unit: "USD", usage: { today: {}, total: {} } })
+      }
+      if (path.endsWith("/user/checkin")) {
+        return Response.json({ code: 0, data: { enabled: true, claimed_today: true } })
+      }
+      if (path.endsWith("/user/profile")) {
+        const bearer = new Headers(init.headers).get("authorization")
+        expect(["Bearer jwt-a", "Bearer jwt-b"]).toContain(bearer)
+        return Response.json({ code: 0, data: { balance: 20, dedicated_balance: bearer === "Bearer jwt-a" ? 31 : 47 } })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+
+    const plugin = await XingchiPlugin({}, {})
+    const authFor = (email, key, panelToken) => ({
+      type: "oauth",
+      access: key,
+      panelToken,
+      accountId: email,
+    })
+    const usageA = await plugin.auth.usage(async () => authFor("a@example.test", "sk-a", "jwt-a"))
+    const usageB = await plugin.auth.usage(async () => authFor("b@example.test", "sk-b", "jwt-b"))
+
+    expect(usageA.windows.find((window) => window.name === "专属额度")).toMatchObject({
+      display: "31.00 额度",
+      aside: true,
+    })
+    expect(usageB.windows.find((window) => window.name === "专属额度")).toMatchObject({
+      display: "47.00 额度",
+      aside: true,
+    })
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("专属额度超时仍能在宿主截止前返回普通余额和签到状态", async () => {
+  const originalFetch = globalThis.fetch
+  const originalTimeout = AbortSignal.timeout
+  const deadlines = new WeakMap()
+  let elapsed = 0
+  let profileRequested = false
+  try {
+    AbortSignal.timeout = (ms) => {
+      const { signal } = new AbortController()
+      deadlines.set(signal, elapsed + ms)
+      return signal
+    }
+    globalThis.fetch = async (url, init = {}) => {
+      const path = new URL(String(url)).pathname
+      if (path.endsWith("/v1/usage")) {
+        elapsed += 14_000
+        return Response.json({ balance: 20, remaining: 20, unit: "USD", usage: { today: {}, total: {} } })
+      }
+      if (path.endsWith("/user/checkin")) {
+        return Response.json({ code: 0, data: { enabled: true, claimed_today: true } })
+      }
+      if (path.endsWith("/user/profile")) {
+        profileRequested = true
+        elapsed = deadlines.get(init.signal) ?? Infinity
+        throw new DOMException("Profile timed out", "TimeoutError")
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+
+    const plugin = await XingchiPlugin({}, {})
+    const usage = await plugin.auth.usage(async () => ({
+      type: "oauth", access: "sk-a", panelToken: "jwt-a",
+    }))
+    expect(profileRequested).toBe(true)
+    expect(usage.balance).toBe("20.00 USD")
+    expect(usage.windows.find((window) => window.name === "每日签到")?.display).toContain("今日已签到")
+    expect(usage.windows.some((window) => window.name === "专属额度")).toBe(false)
+    expect(elapsed).toBeLessThan(20_000)
+  } finally {
+    globalThis.fetch = originalFetch
+    AbortSignal.timeout = originalTimeout
+  }
+})
+
+test("读取专属额度遇到过期令牌时续期并保存到当前账号，同轮返回签到状态", async () => {
+  const original = globalThis.fetch
+  const saves = []
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const path = new URL(String(url)).pathname
+      const bearer = new Headers(init.headers).get("authorization")
+      if (path.endsWith("/v1/usage")) {
+        return Response.json({ balance: 20, remaining: 20, unit: "USD", usage: { today: {}, total: {} } })
+      }
+      if (path.endsWith("/user/checkin")) {
+        return bearer === "Bearer jwt-new"
+          ? Response.json({ code: 0, data: { enabled: true, claimed_today: true } })
+          : Response.json({ code: 401, message: "expired" }, { status: 401 })
+      }
+      if (path.endsWith("/user/profile")) {
+        return bearer === "Bearer jwt-new"
+          ? Response.json({ code: 0, data: { balance: 20, dedicated_balance: 88 } })
+          : Response.json({ code: 401, message: "expired" }, { status: 401 })
+      }
+      if (path.endsWith("/auth/refresh")) {
+        expect(JSON.parse(init.body)).toEqual({ refresh_token: "refresh-old" })
+        return Response.json({ code: 0, data: { access_token: "jwt-new", refresh_token: "refresh-new", expires_in: 3600 } })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+
+    const plugin = await XingchiPlugin({ client: { auth: { set: async (value) => saves.push(value) } } }, {})
+    const usage = await plugin.auth.usage(async () => ({
+      type: "api",
+      key: "sk-a",
+      accountId: "a@example.test",
+      metadata: { accessToken: "jwt-old", refreshToken: "refresh-old" },
+    }))
+    expect(usage.windows.find((window) => window.name === "专属额度").display).toBe("88.00 额度")
+    expect(saves).toHaveLength(1)
+    expect(saves[0].path.id).toBe("xingchi")
+    expect(saves[0].body.metadata.accessToken).toBe("jwt-new")
+    expect(saves[0].body.metadata.refreshToken).toBe("refresh-new")
+    expect(usage.windows.find((window) => window.name === "每日签到")?.display).toContain("今日已签到")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
 test("usage 钩子认旧版 quota 格式：给出已用/总量的额度窗口", async () => {
   const original = globalThis.fetch
   try {
