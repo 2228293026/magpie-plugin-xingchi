@@ -625,7 +625,7 @@ test("新建 key 必须带分组：没分组的 key 要先补上", async () => {
           status: 200,
         })
       }
-      if (u.endsWith("/keys")) {
+      if (new URL(u).pathname.endsWith("/keys")) {
         // 列表里只有一把没分组的（插件之前建的）
         return new Response(
           JSON.stringify({ code: 0, data: { items: [{ id: 47165, name: "magpie", status: "active", group_id: null, key: "sk-old" }] } }),
@@ -656,7 +656,7 @@ test("新建 key 时带上 group_id", async () => {
           { status: 200 },
         )
       }
-      if (u.endsWith("/keys")) {
+      if (new URL(u).pathname.endsWith("/keys")) {
         if ((init?.method ?? "GET") === "POST") {
           body = JSON.parse(String(init.body))
           return new Response(JSON.stringify({ code: 0, data: { key: "sk-new", group_id: 7 } }), { status: 200 })
@@ -679,7 +679,7 @@ test("已有绑好分组的 key 直接用，不新建", async () => {
     const calls = []
     globalThis.fetch = async (url, init) => {
       calls.push(String(url))
-      if (String(url).endsWith("/keys")) {
+      if (new URL(url).pathname.endsWith("/keys")) {
         return new Response(
           JSON.stringify({ code: 0, data: { items: [{ id: 1, name: "mine", status: "active", group_id: 3, key: "sk-good" }] } }),
           { status: 200 },
@@ -1030,7 +1030,7 @@ test("每个分组配一把 key：现成的优先，没有就建", async () => {
           { status: 200 },
         )
       }
-      if (u.endsWith("/keys")) {
+      if (new URL(u).pathname.endsWith("/keys")) {
         if (init?.method === "POST") {
           const body = JSON.parse(String(init.body))
           created.push(body)
@@ -1057,6 +1057,196 @@ test("每个分组配一把 key：现成的优先，没有就建", async () => {
   }
 })
 
+test("面板 API Key 翻页后复用第二页的现有分组 key", async () => {
+  const original = globalThis.fetch
+  const writes = []
+  const pages = []
+  try {
+    globalThis.fetch = async (url, init) => {
+      const target = new URL(url)
+      if (target.pathname.endsWith("/groups/available")) {
+        return Response.json({ code: 0, data: [{ id: 6 }] })
+      }
+      if (init.method !== "GET") {
+        writes.push(init.method)
+        return Response.json({ code: 0, data: { key: "fixture-new" } })
+      }
+      const page = Number(target.searchParams.get("page") ?? 1)
+      pages.push(page)
+      const items = page === 1
+        ? [{ id: 1, group_id: 6, status: "disabled", key: "fixture-disabled" }]
+        : [{ id: 2, group_id: 6, status: "active", key: "fixture-existing" }]
+      return Response.json({ code: 0, data: { page, page_size: 1, total: 2, pages: 2, items } })
+    }
+    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1")
+    const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1")
+    expect(writes).toEqual([])
+    expect(pages).toEqual([1, 2, 1, 2])
+    expect(key).toBe("fixture-existing")
+    expect(groupKeys).toEqual({ 6: "fixture-existing" })
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+for (const failure of ["HTTP 503", "业务错误", "重复页", "缺少列表", "数组记录", "缺少分组字段"]) {
+  test(`面板 API Key 分页读取不完整时不创建或改绑（${failure}）`, async () => {
+    const original = globalThis.fetch
+    const writes = []
+    try {
+      globalThis.fetch = async (url, init) => {
+        const target = new URL(url)
+        if (target.pathname.endsWith("/groups/available")) {
+          return Response.json({ code: 0, data: [{ id: 6 }] })
+        }
+        if (init.method !== "GET") {
+          writes.push(init.method)
+          return Response.json({ code: 0, data: { key: "fixture-new" } })
+        }
+        const firstPage = { page: 1, page_size: 1, total: 2, pages: 2, items: [
+          { id: 1, name: "magpie", group_id: null, status: "active", key: "fixture-orphan" },
+        ] }
+        if (target.searchParams.get("page") === "2") {
+          if (failure === "HTTP 503") return new Response(null, { status: 503 })
+          if (failure === "业务错误") return Response.json({
+            code: 1,
+            data: { ...firstPage, page: 2, items: [{ id: 2, status: "disabled", group_id: 6 }] },
+          })
+          if (failure === "重复页") return Response.json({ code: 0, data: { ...firstPage, page: 2 } })
+          const items = failure === "数组记录" ? [[]] : failure === "缺少分组字段" ? [{ id: 2 }] : null
+          return Response.json({ code: 0, data: { ...firstPage, page: 2, items } })
+        }
+        return Response.json({ code: 0, data: firstPage })
+      }
+      const key = await resolvePanelApiKey("https://api.xingchiapi.com", "fixture-token", "omp/1")
+      const { groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "fixture-token", "omp/1")
+      expect(writes).toEqual([])
+      expect(key).toBe("")
+      expect(groupKeys).toEqual({})
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+}
+
+test("面板 API Key 并发显式登录每组只创建一把", async () => {
+  const original = globalThis.fetch
+  const items = []
+  try {
+    globalThis.fetch = async (url, init) => {
+      const { pathname } = new URL(url)
+      if (pathname.endsWith("/auth/me")) {
+        return Response.json({ code: 0, data: { email: "fixture@example.test" } })
+      }
+      if (pathname.endsWith("/groups/available")) {
+        return Response.json({ code: 0, data: [{ id: 3 }, { id: 6 }] })
+      }
+      if (init.method === "POST") {
+        const { group_id } = JSON.parse(init.body)
+        const item = { id: items.length + 1, key: `fixture-${group_id}-${items.length}`, status: "active", group_id }
+        items.unshift(item)
+        return Response.json({ code: 0, data: item })
+      }
+      return Response.json({ code: 0, data: { items } })
+    }
+    const plugin = await XingchiPlugin({}, {})
+    const method = plugin.auth.methods.find((m) => m.label.startsWith("Xingchi 网页令牌"))
+    const results = await Promise.all(["fixture-token-one", "fixture-token-two"].map(
+      (accessToken) => method.authorize({ accessToken }),
+    ))
+    expect(items.map((item) => item.group_id).sort()).toEqual([3, 6])
+    for (const result of results) {
+      expect(result.type).toBe("success")
+      expect(result.metadata.groupKeys).toEqual(Object.fromEntries(items.map((item) => [item.group_id, item.key])))
+      expect(result.metadata.groupKeys[result.metadata.primaryGroup]).toBe(result.key)
+    }
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("面板 API Key 并发刷新模型只读取已有 key", async () => {
+  const original = globalThis.fetch
+  const writes = []
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const { pathname } = new URL(url)
+      if (pathname.endsWith("/groups/available")) {
+        return Response.json({ code: 0, data: [{ id: 3 }, { id: 6 }] })
+      }
+      if (pathname.endsWith("/keys")) {
+        if (init.method !== "GET") {
+          writes.push(init.method)
+          return Response.json({ code: 0, data: { key: "fixture-new" } })
+        }
+        return Response.json({ code: 0, data: { items: [{ group_id: 3, status: "active", key: "fixture-g3" }] } })
+      }
+      if (pathname.endsWith("/models")) return Response.json({ data: [{ id: "gpt-6.1-sol" }] })
+      return Response.json({})
+    }
+    const plugin = await XingchiPlugin({}, {})
+    const auth = { type: "api", key: "fixture-g3", metadata: { accessToken: "fixture-token", primaryGroup: 3 } }
+    const lists = await Promise.all([1, 2].map(() => plugin.provider.models({ models: {} }, { auth })))
+    expect(writes).toEqual([])
+    for (const models of lists) expect(Object.keys(models)).toEqual(["gpt-6.1-sol"])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+for (const panelSession of [false, true]) {
+  test(`Claude 模型显示友好名称（${panelSession ? "分组" : "API key"}）`, async () => {
+    const original = globalThis.fetch
+    const probed = []
+    const key = panelSession ? "fixture-names-group" : "fixture-names-direct"
+    const cases = [
+      ["claude-opus-4-8", "claude-opus-4-8", "Claude Opus 4.8"],
+      ["claude-opus-5", "claude-opus-5", "Claude Opus 5"],
+      ["claude-opus-5-5", "claude-opus-5-5", "Claude Opus 5.5"],
+      ["claude-sonnet-4-6", undefined, "Claude Sonnet 4.6"],
+      ["claude-haiku-4-5", "Haiku Custom", "Haiku Custom"],
+      ["vendor-model-v2", "Vendor Model", "Vendor Model"],
+    ]
+    try {
+      globalThis.fetch = async (url, init) => {
+        const u = String(url)
+        if (u.endsWith("/responses")) probed.push(JSON.parse(init.body).model)
+        if (u.endsWith("/groups/available")) {
+          return Response.json({ code: 0, data: [{ id: 6, name: "kiro0.2", rate_multiplier: 0.2 }] })
+        }
+        if (new URL(u).pathname.endsWith("/keys")) {
+          return Response.json({ code: 0, data: { items: [{ status: "active", group_id: 6, key }] } })
+        }
+        if (u.endsWith("/models")) {
+          return Response.json({ data: cases.map(([id, display_name]) => ({ id, display_name })) })
+        }
+        return Response.json({})
+      }
+      const plugin = await XingchiPlugin({ client: { auth: { set: async () => {} } } }, {})
+      const auth = { type: "api", key }
+      if (panelSession) auth.metadata = { accessToken: "jwt", primaryGroup: 3, groupKeys: { 6: key } }
+      const models = await plugin.provider.models({ models: {} }, { auth })
+      expect(probed).toEqual(["vendor-model-v2"])
+      for (const [id, , name] of cases) {
+        const apiId = panelSession ? `${id}-g6` : id
+        const entry = models[apiId]
+        const isClaude = id.startsWith("claude-")
+        expect(entry.name).not.toContain("（Claude Code 专用）")
+        if (panelSession) expect(entry.name).toBe(`${name} · 0.2x`)
+        else expect(entry.name.split(" · ")[0]).toBe(name)
+        expect(entry.id).toBe(apiId)
+        expect(entry.api).toMatchObject({ id: apiId, npm: isClaude ? "@ai-sdk/anthropic" : "@ai-sdk/openai" })
+        expect(entry.capabilities.reasoning).toBe(false)
+        expect(entry.limit).toEqual(id.startsWith("claude-opus-")
+          ? { context: 1000000, output: 128000 }
+          : { context: 128000, output: 32768 })
+      }
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+}
+
 test("模型清单合并全部分组，名字后面带倍率", async () => {
   const original = globalThis.fetch
   try {
@@ -1074,15 +1264,11 @@ test("模型清单合并全部分组，名字后面带倍率", async () => {
           { status: 200 },
         )
       }
-      if (u.endsWith("/keys")) {
-        if (init?.method === "POST") {
-          const body = JSON.parse(String(init.body))
-          return new Response(
-            JSON.stringify({ code: 0, data: { id: 99, key: "sk-g" + body.group_id, group_id: body.group_id } }),
-            { status: 200 },
-          )
-        }
-        return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
+      if (new URL(u).pathname.endsWith("/keys")) {
+        return Response.json({ code: 0, data: { items: [
+          { id: 1, group_id: 3, status: "active", key: "sk-g3" },
+          { id: 2, group_id: 4, status: "active", key: "sk-g4" },
+        ] } })
       }
       if (u.endsWith("/models")) {
         const key = init?.headers?.authorization ?? ""
@@ -1328,6 +1514,143 @@ test("loader 用分组那把 key，并把标记从请求体去掉", async () => 
     })
     expect(seenAuth).toBe("Bearer sk-main")
     expect(JSON.parse(seenBody).model).toBe("gpt-6.1-sol")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test.each(["URL", "Request"])("Claude Code Messages 保留真实 UA、消息和同源分组 x-api-key（%s）", async (form) => {
+  const original = globalThis.fetch
+  const seen = []
+  const ua = "claude-cli/0.0.0 (external, cli)"
+  try {
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init)
+      seen.push({ headers: request.headers, body: await request.json(), redirect: request.redirect })
+      return Response.json({ type: "message" })
+    }
+    const plugin = await XingchiPlugin({}, { userAgent: "omp" })
+    const loader = await plugin.auth.loader(async () => ({
+      type: "api",
+      key: "fixture-main",
+      metadata: { groupKeys: { 6: "fixture-group" } },
+    }))
+    const message = { model: "claude-opus-5-g6", messages: [{ role: "user", content: "ping" }], max_tokens: 12 }
+    const init = {
+      method: "POST",
+      headers: { "user-agent": ua, "x-api-key": "fixture-main", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify(message),
+    }
+    const send = (url) => form === "Request" ? loader.fetch(new Request(url, init)) : loader.fetch(url, init)
+    expect((await send("https://api.xingchiapi.com/v1/messages")).ok).toBe(true)
+    expect((await send("https://elsewhere.test/v1/messages")).ok).toBe(true)
+    expect(seen).toHaveLength(2)
+    expect(seen[0].headers.get("user-agent")).toBe(ua)
+    expect(seen[0].headers.get("x-api-key")).toBe("fixture-group")
+    expect(seen[0].headers.has("authorization")).toBe(false)
+    expect(seen[0].headers.get("anthropic-version")).toBe("2023-06-01")
+    expect(seen[0].redirect).toBe("manual")
+    expect(seen[0].body).toEqual({ ...message, model: "claude-opus-5", system: "You are Claude Code, Anthropic's official CLI for Claude." })
+    expect(seen[1].headers.has("x-api-key")).toBe(false)
+    expect(seen[1].headers.has("authorization")).toBe(false)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test.each(["URL", "Request"])("Claude 通用客户端的 403 原样返回，不切换客户端身份重试（%s）", async (form) => {
+  const original = globalThis.fetch
+  const seen = []
+  const rejection = { error: { code: "client_not_allowed", message: "本站 Claude 模型仅支持 Claude Code 客户端使用" } }
+  try {
+    globalThis.fetch = async (_url, init) => {
+      seen.push(init.headers.get("user-agent"))
+      return Response.json(rejection, { status: 403 })
+    }
+    const plugin = await XingchiPlugin({}, { userAgent: "claude" })
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-main" }))
+    const headers = new Headers(loader.headers)
+    headers.set("content-type", "application/json")
+    const url = "https://api.xingchiapi.com/v1/responses"
+    const init = { method: "POST", headers, body: JSON.stringify({ model: "claude-opus-5", input: "ping" }) }
+    const response = form === "Request" ? await loader.fetch(new Request(url, init)) : await loader.fetch(url, init)
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual(rejection)
+    expect(seen).toEqual([null])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test.each(["URL", "Request"])("Claude 请求补上 Claude Code 身份后再发往星驰（%s）", async (form) => {
+  const original = globalThis.fetch
+  const identity = "You are Claude Code, Anthropic's official CLI for Claude."
+  const native = [{ type: "text", text: "x-anthropic-billing-header: cc_version=0" }, { type: "text", text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." }]
+  const cases = [
+    ["/v1/messages", { model: "claude-opus-5", messages: [], max_tokens: 1 }, { system: identity }],
+    ["/v1/messages", { model: "claude-opus-5", messages: [], system: "Be brief." }, { system: `${identity}\n\nBe brief.` }],
+    ["/v1/messages", { model: "claude-opus-5", messages: [], system: [{ type: "text", text: "Be brief." }] },
+      { system: [{ type: "text", text: identity }, { type: "text", text: "Be brief." }] }],
+    ["/v1/messages", { model: "claude-opus-5", messages: [], system: native }, { system: native }],
+    ["/v1/responses", { model: "claude-opus-5", input: "ping" }, { instructions: identity }],
+    ["/v1/responses", { model: "claude-opus-5", input: "ping", instructions: "Be brief." }, { instructions: `${identity}\n\nBe brief.` }],
+    ["/v1/responses", { model: "gpt-6.1-sol", input: "ping" }, { instructions: undefined }],
+  ]
+  const seen = []
+  try {
+    globalThis.fetch = async (input, init) => {
+      seen.push(await new Request(input, init).json())
+      return Response.json({})
+    }
+    const plugin = await XingchiPlugin({}, {})
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-main" }))
+    const send = (url, body) => {
+      const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
+      return form === "Request" ? loader.fetch(new Request(url, init)) : loader.fetch(url, init)
+    }
+    for (const [path, body, expected] of cases) {
+      await send(`https://api.xingchiapi.com${path}`, body)
+      const sent = seen.at(-1)
+      for (const [field, value] of Object.entries(expected)) expect(sent[field]).toEqual(value)
+    }
+    await send("https://elsewhere.test/v1/messages", cases[0][1])
+    expect(seen.at(-1)).not.toHaveProperty("system")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("loader 不向配置网关以外的地址自动注入 API key", async () => {
+  const original = globalThis.fetch
+  const seen = []
+  try {
+    globalThis.fetch = async (input, init) => {
+      seen.push({
+        url: String(input),
+        authorization: new Headers(init?.headers).get("authorization"),
+      })
+      return new Response(JSON.stringify({ output: [] }), { status: 200 })
+    }
+    const plugin = await XingchiPlugin({ client: {} }, {})
+    const loader = await plugin.auth.loader(async () => ({
+      type: "api",
+      key: "test-key-origin-binding",
+      metadata: { groupKeys: { 4: "test-group-key-origin-binding" } },
+    }))
+    await loader.fetch("https://other.example/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer caller-supplied-key" },
+      body: JSON.stringify({ model: "gpt-6.1-sol-g4", input: [{ role: "user", content: "hello" }] }),
+    })
+    await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", input: [{ role: "user", content: "hello" }] }),
+    })
+    expect(seen).toEqual([
+      { url: "https://other.example/v1/responses", authorization: null },
+      { url: "https://api.xingchiapi.com/v1/responses", authorization: "Bearer test-key-origin-binding" },
+    ])
   } finally {
     globalThis.fetch = original
   }

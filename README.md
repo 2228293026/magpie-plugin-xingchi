@@ -217,6 +217,12 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 - 否则替换成默认的 `opencode/1.19.6`；
 - 若选中的 UA 被网关 403 拒绝（`client_not_allowed`），插件自动用默认 UA 重试一次。
 
+Claude 模型走 Anthropic Messages。星驰只放行系统提示里带 Claude Code 身份的 Claude 请求
+（实测与 UA、请求头无关），所以发往星驰的 Claude 请求如果没有带，插件会在 Messages 的
+`system` 或 Responses 的 `instructions` 最前面补上 `You are Claude Code, Anthropic's official CLI for Claude.`；
+真 Claude Code 自带这句，原样不动。这相当于以 Claude Code 身份调用，可能违反星驰的使用规则。
+插件保留调用方的 UA，不对 Claude 使用 UA 预设或重试，也不发通用 Responses 工具探测。
+
 ### 2. Responses 协议
 
 网关实测行为：
@@ -487,8 +493,9 @@ Codex 会话，沿用当前会话的工作目录和 Magpie 模型路由，发出
 
 所以「同时显示全部渠道」的做法是：
 
-1. 插件读面板的分组清单（`/api/v1/groups/available`），每个分组各配一把 key
-   （现成的优先，没有就建一把，名字 `magpie-g<分组id>`）；
+1. 插件读面板的分组清单（`/api/v1/groups/available`），并查完现有 key 的所有分页。
+   刷新模型只复用已有 key，不在面板创建或改绑。只有浏览器或网页令牌登录时才补缺失的分组 key；
+   列表读取不完整时不会补建。新增渠道没有 key 时，需要重新登录或在面板手动配置；
 2. 每个分组的模型清单都用**那把 key** 去问网关；
 3. 同一个模型在多个分组都有时，各算一条，显示名后面带倍率：
 

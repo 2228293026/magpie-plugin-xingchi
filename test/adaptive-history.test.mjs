@@ -265,7 +265,8 @@ test("旧缓存失效后允许上限提高到 100，不再固定封装 20 轮以
 })
 
 test.each([
-  [400, { code: "context_length_exceeded", message: "20 turns" }],
+  [400, { code: "context_length_exceeded",
+    message: "Your input exceeds the context window of this model. Please adjust your input and try again." }],
   [429, { code: "rate_limit_exceeded", message: "20 turns" }],
   [500, { type: "upstream_error", message: "session_turn_limit_exceeded: 20 turns" }],
   [403, { type: "billing_error", message: "insufficient balance" }],

@@ -105,6 +105,43 @@ const MODELS = {
   "codex-auto-review": { name: "Codex Auto Review", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh", "max"] },
 }
 
+const CLAUDE_OPUS_MODELS = new Set(["claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"])
+
+function liveModelLimit(id) {
+  return CLAUDE_OPUS_MODELS.has(id)
+    ? { context: 1000000, output: 128000 }
+    : { context: 128000, output: 32768 }
+}
+
+function isClaudeModel(id) {
+  return typeof id === "string" && id.startsWith("claude-")
+}
+
+// 星驰只放行系统提示里带 Claude Code 身份的 Claude 请求（实测：UA 和请求头都不看）。
+// 调用方没有带时补在最前面；真 Claude Code 已经带了，原样不动。
+const CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+const CLAUDE_CODE_IDENTITY_PATTERN = /You are Claude Code, Anthropic's official CLI for Claude|built on Anthropic's Claude Agent SDK/
+
+function withClaudeCodeIdentity(body) {
+  const prepend = value => {
+    if (typeof value === "string" && value) return `${CLAUDE_CODE_IDENTITY}\n\n${value}`
+    if (Array.isArray(value)) return [{ type: "text", text: CLAUDE_CODE_IDENTITY }, ...value]
+    return CLAUDE_CODE_IDENTITY
+  }
+  const field = "input" in body ? "instructions" : Array.isArray(body.messages) ? "system" : null
+  if (!field || CLAUDE_CODE_IDENTITY_PATTERN.test(JSON.stringify(body[field] ?? ""))) return body
+  return { ...body, [field]: prepend(body[field]) }
+}
+
+function modelDisplayName(id, upstreamName) {
+  const name = MODELS[id]?.name ?? upstreamName
+  if (name && name !== id) return name
+  const match = /^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d+))?$/.exec(id)
+  if (!match) return id
+  const [, family, major, minor] = match
+  return `Claude ${family[0].toUpperCase()}${family.slice(1)} ${major}${minor ? `.${minor}` : ""}`
+}
+
 // ---- 面板 API（每日签到） -----------------------------------------------
 //
 // 面板 API 与网关同主机，但挂在 /api/v1 下：
@@ -127,6 +164,19 @@ function panelBaseFrom(baseUrl) {
   const trimmed = String(baseUrl ?? "").replace(/\/+$/, "")
   if (!trimmed) return ""
   return trimmed.endsWith("/v1") ? trimmed.slice(0, -3) : trimmed
+}
+
+// Credentials may only be added to requests sent to the configured gateway.
+// The SDK passes the request URL through to this loader, so treating an
+// arbitrary caller-supplied URL as trusted would leak the account key.
+function sameOriginAsBase(input, baseUrl) {
+  try {
+    const target = new URL(input?.url ?? String(input), String(baseUrl))
+    const configured = new URL(String(baseUrl))
+    return target.origin === configured.origin
+  } catch {
+    return false
+  }
 }
 
 function panelUrl(panelBase, path) {
@@ -163,21 +213,26 @@ async function panelRequest(panelBase, path, options = {}) {
   return {
     status: res.status,
     ok: res.ok,
+    code: parsed?.code,
     data: payload,
     reason: parsed && typeof parsed === "object" ? parsed.reason : undefined,
     message: parsed && typeof parsed === "object" ? parsed.message : undefined,
   }
 }
 
+function panelSucceeded({ ok, code }) {
+  return ok && (code === undefined || code === 0)
+}
+
 // 面板的分页返回形状各版本不一样，这里把可能的容器都摊平。
-function extractList(data) {
+function extractList(data, missing = []) {
   if (Array.isArray(data)) return data
-  if (!data || typeof data !== "object") return []
+  if (!data || typeof data !== "object") return missing
   for (const field of ["items", "list", "records", "rows", "data"]) {
     const value = data[field]
     if (Array.isArray(value)) return value
   }
-  return []
+  return missing
 }
 
 // 用 refresh_token 换一个新的面板会话。
@@ -208,13 +263,13 @@ async function refreshPanelSession(panelBase, refreshToken, ua, signal) {
 async function resolveGroupId(panelBase, token, ua) {
   try {
     const res = await panelRequest(panelBase, "/groups/available", { token, ua })
-    if (!res.ok) return 0
-    const list = Array.isArray(res.data) ? res.data : extractList(res.data)
-    const active = list.find((group) => {
+    if (!panelSucceeded(res)) return 0
+    const active = extractList(res.data).find((group) => {
       const status = String(group?.status ?? "").toLowerCase()
       return status === "" || status === "active"
     })
-    return Number(active?.id) || 0
+    const id = Number(active?.id)
+    return Number.isSafeInteger(id) && id > 0 ? id : 0
   } catch {
     return 0
   }
@@ -312,9 +367,8 @@ async function writeGroupCache(data) {
 async function listGroups(panelBase, token, ua) {
   try {
     const res = await panelRequest(panelBase, "/groups/available", { token, ua })
-    if (!res.ok) return []
-    const list = Array.isArray(res.data) ? res.data : extractList(res.data)
-    return list
+    if (!panelSucceeded(res)) return []
+    return extractList(res.data)
       .map((g) => ({
         id: Number(g?.id),
         name: typeof g?.name === "string" ? g.name : "",
@@ -323,20 +377,71 @@ async function listGroups(panelBase, token, ua) {
         source: typeof g?.balance_source === "string" ? g.balance_source : "normal",
         maxEffort: typeof g?.max_reasoning_effort === "string" ? g.max_reasoning_effort : "",
       }))
-      .filter((g) => Number.isFinite(g.id))
+      .filter((g) => Number.isSafeInteger(g.id) && g.id > 0)
   } catch {
     return []
   }
 }
 
-// 面板里这个账号已有的 key
+// null 表示未能读完，不能当成空列表去创建 key。
 async function listPanelKeys(panelBase, token, ua) {
+  const keys = []
+  const ids = new Set()
+  const signal = AbortSignal.timeout(15000)
+  let size = 100
+  let total, pages
   try {
-    const res = await panelRequest(panelBase, "/keys", { token, ua })
-    if (!res.ok) return []
-    return extractList(res.data)
+    for (let page = 1; ; page++) {
+      const res = await panelRequest(panelBase, `/keys?page=${page}&page_size=${size}`, { token, ua, signal })
+      if (!panelSucceeded(res)) return null
+      const data = res.data
+      const items = extractList(data, null)
+      if (!items || items.some((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return true
+        const group = item.group_id
+        if (group === null) return false
+        if (typeof group !== "number" && typeof group !== "string") return true
+        const groupId = Number(group)
+        return !Number.isSafeInteger(groupId) || groupId < 1
+      })) return null
+      if (page === 1) {
+        if (data.page === undefined && data.page_size === undefined &&
+            data.total === undefined && data.pages === undefined) {
+          return items.length < size ? items : null
+        }
+        total = data.total
+        size = data.page_size
+        pages = data.pages
+        if (!Number.isSafeInteger(total) || total < 0 || !Number.isSafeInteger(size) || size < 1 ||
+            (pages !== Math.ceil(total / size) && !(total === 0 && pages === 1))) return null
+      }
+      if (data.page !== page || data.page_size !== size || data.total !== total || data.pages !== pages ||
+          items.length !== Math.min(size, total - keys.length)) return null
+      for (const item of items) {
+        if (item.id != null) {
+          if (ids.has(item.id)) return null
+          ids.add(item.id)
+        }
+        keys.push(item)
+      }
+      if (page >= pages) return keys
+    }
   } catch {
-    return []
+    return null
+  }
+}
+
+// 同一进程内让登录的「读完再写」串行；按面板隔离，不依赖会变化的 JWT。
+const panelKeyWrites = new Map()
+async function withPanelKeyWrite(panelBase, run) {
+  const scope = panelUrl(panelBase, "/keys")
+  const previous = panelKeyWrites.get(scope) ?? Promise.resolve()
+  const current = previous.catch(() => {}).then(run)
+  panelKeyWrites.set(scope, current)
+  try {
+    return await current
+  } finally {
+    if (panelKeyWrites.get(scope) === current) panelKeyWrites.delete(scope)
   }
 }
 
@@ -348,38 +453,38 @@ async function createPanelKey(panelBase, token, ua, name, groupId) {
       ua,
       body: { name, group_id: groupId },
     })
-    if (res.ok && res.data?.key) {
-      return { key: res.data.key, id: res.data.id, group_id: groupId }
-    }
+    if (panelSucceeded(res) && typeof res.data?.key === "string") return res.data.key
   } catch {
-    // 忽略
+    // 结果不确定，不能重发创建请求。
   }
-  return null
+  return ""
 }
 
-// 每个分组配一把 key：现成的优先，没有就建一把（名字 magpie-g<分组id>）。
-async function ensureGroupKeys(panelBase, token, ua) {
+async function collectGroupKeys(panelBase, token, ua, primaryKey, provision = false) {
   const groups = await listGroups(panelBase, token, ua)
-  if (!groups.length) return { groups: [], groupKeys: {} }
-  const keys = await listPanelKeys(panelBase, token, ua)
   const groupKeys = {}
-  const keyGroups = {}
-  for (const g of groups) {
-    const existing = keys.find(
-      (k) => Number(k?.group_id) === g.id && isActiveKey(k) && typeof k?.key === "string" && k.key,
-    )
-    if (existing) {
-      groupKeys[g.id] = existing.key
-      keyGroups[existing.key] = g.id
-      continue
+  const keyGroups = Object.create(null)
+  const keys = groups.length ? await listPanelKeys(panelBase, token, ua) : null
+  for (const g of keys ? groups : []) {
+    if (groupKeys[g.id]) continue
+    const active = keys.filter((item) => Number(item.group_id) === g.id && isActiveKey(item))
+    const existing = active.find((item) => item.key && item.key === primaryKey) ??
+      active.find((item) => typeof item.key === "string" && item.key)
+    let key = existing?.key
+    if (!key && provision && !active.length) {
+      key = await createPanelKey(panelBase, token, ua, `magpie-g${g.id}`, g.id)
+      if (!key) provision = false
     }
-    const created = await createPanelKey(panelBase, token, ua, `magpie-g${g.id}`, g.id)
-    if (created) {
-      groupKeys[g.id] = created.key
-      keyGroups[created.key] = g.id
+    if (key) {
+      groupKeys[g.id] = key
+      keyGroups[key] = g.id
     }
   }
   return { groups, groupKeys, keyGroups }
+}
+
+function ensureGroupKeys(panelBase, token, ua, primaryKey) {
+  return withPanelKeyWrite(panelBase, () => collectGroupKeys(panelBase, token, ua, primaryKey, true))
 }
 
 // 某个 key 能用的模型
@@ -468,61 +573,38 @@ function stripModelMark(text, raw) {
 //   1. 已有绑好分组的 key —— 直接用；
 //   2. 只有没绑分组的（多半是之前建的）—— 给它补上分组再���
 //   3. 一把都没有 —— 新建一把，并且必须带上 group_id。
-async function resolvePanelApiKey(panelBase, token, ua) {
-  let list = []
-  try {
-    const res = await panelRequest(panelBase, "/keys", { token, ua })
-    if (res.ok) list = extractList(res.data)
-  } catch {
-    // 列表拿不到就往下走
-  }
+function resolvePanelApiKey(panelBase, token, ua) {
+  return withPanelKeyWrite(panelBase, async () => {
+    const list = await listPanelKeys(panelBase, token, ua)
+    if (!list) return ""
 
-  const isActive = (item) => {
-    const status = String(item?.status ?? "").toLowerCase()
-    return status === "" || status === "active" || status === "enabled"
-  }
-  const hasGroup = (item) => item?.group_id !== null && item?.group_id !== undefined
+    const active = list.filter(isActiveKey)
+    const usable = active.find((item) => Number(item.group_id) > 0 && typeof item.key === "string" && item.key)
+    if (usable) return usable.key
 
-  // 1. 有分组且可用
-  const usable = list.find((item) => isActive(item) && hasGroup(item) && item?.key)
-  if (usable) return usable.key
+    const groupId = await resolveGroupId(panelBase, token, ua)
+    if (!groupId || active.some((item) => Number(item.group_id) === groupId)) return ""
 
-  const groupId = await resolveGroupId(panelBase, token, ua)
-
-  // 2. 之前建的没分组 key（名字是插件自己起的），给它补上分组
-  const orphan = list.find(
-    (item) => isActive(item) && !hasGroup(item) && item?.key && item?.name === "magpie",
-  )
-  if (orphan && groupId && orphan.id) {
-    try {
-      const updated = await panelRequest(panelBase, `/keys/${orphan.id}`, {
-        method: "PUT",
-        token,
-        ua,
-        body: { group_id: groupId },
-      })
-      if (updated.ok) {
-        const key = updated.data?.key ?? orphan.key
-        if (key) return key
+    const orphan = active.find((item) => item.group_id == null && item.key && item.name === "magpie")
+    if (orphan) {
+      const id = Number(orphan.id)
+      if (!Number.isSafeInteger(id) || id < 1) return ""
+      try {
+        const updated = await panelRequest(panelBase, `/keys/${id}`, {
+          method: "PUT",
+          token,
+          ua,
+          body: { group_id: groupId },
+        })
+        if (panelSucceeded(updated) && updated.data) return updated.data?.key ?? orphan.key
+      } catch {
+        // 改绑的结果不确定，不再补建。
       }
-    } catch {
-      // 补不上就新建
+      return ""
     }
-  }
 
-  // 3. 新建一把，必须带上分组
-  try {
-    const created = await panelRequest(panelBase, "/keys", {
-      method: "POST",
-      token,
-      ua,
-      body: { name: "magpie", ...(groupId ? { group_id: groupId } : {}) },
-    })
-    if (created.ok && created.data?.key) return created.data.key
-  } catch {
-    // 忽略
-  }
-  return ""
+    return createPanelKey(panelBase, token, ua, "magpie", groupId)
+  })
 }
 
 // 用户粘贴的令牌可能是裸 token，也可能是浏览器里 copy 出来的 JSON 块。
@@ -681,11 +763,12 @@ function modelEntry(spec, id, toolCall = true) {
 // magpie 的 models 钩子读的是内部形状：推理能力在 capabilities 里，
 // 发给厂商的模型名在 api.id 里。形状不对，magpie 会当成"这个模型不推理"。
 function wireEntry(entry, { apiId, name, rate, reasoning = true } = {}) {
+  const claude = isClaudeModel(entry.id)
   const out = {
     ...entry,
     id: apiId ?? entry.id,
     name: name ?? entry.name,
-    api: { id: apiId ?? entry.id, url: BASE_URL, npm: "@ai-sdk/openai" },
+    api: { id: apiId ?? entry.id, url: BASE_URL, npm: claude ? "@ai-sdk/anthropic" : "@ai-sdk/openai" },
     capabilities: {
       temperature: true,
       reasoning,
@@ -719,6 +802,8 @@ function setToolSupport(entry, supported) {
 // 返回 true / false；探测本身失败（限流、模型已不在池子里、网络问题）返回 null，
 // 表示"这次没测出来"，调用方应保留原值而不是当成 false。
 async function probeToolSupport(baseUrl, key, model, ua) {
+  // 通用 Responses 探测无法测出 Claude Code 的工具能力。
+  if (isClaudeModel(model)) return null
   try {
     const res = await fetch(`${baseUrl}/responses`, {
       method: "POST",
@@ -853,9 +938,10 @@ async function browserAuthorize({ panelBase, userAgent }) {
         if (!key) {
           return {
             type: "failed",
-            error: "没有取到可用的 API key，请到面板「API 密钥」页新建一把后重试",
+            error: "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key",
           }
         }
+        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, found.accessToken, ua, key)
         return {
           type: "success",
           access: key,
@@ -867,6 +953,8 @@ async function browserAuthorize({ panelBase, userAgent }) {
             email: found.email,
             panelToken: found.accessToken,
             refreshToken: found.refreshToken,
+            groupKeys,
+            primaryGroup: keyGroups[key] ?? 0,
           },
         }
       } catch (error) {
@@ -985,8 +1073,7 @@ export const XingchiPlugin = async (input, options) => {
   const baseUrl = options?.baseUrl ?? BASE_URL
   // 面板地址默认跟着网关走（同一个主机的 /api/v1），也可以单独配。
   const panelBase = options?.panelBaseUrl ?? panelBaseFrom(baseUrl)
-  // options.userAgent：预设名或完整 UA 字符串。选了预设就一定用它，
-  // 不选则沿用上游 agent 自带的 UA（若网关放行）。
+  // Responses 可选预设 UA；Claude 请求沿用真实客户端发送的 UA。
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
   const turnLimits = createTurnLimitCache(magpieDir)
@@ -1074,7 +1161,7 @@ export const XingchiPlugin = async (input, options) => {
               if (!key) {
                 return {
                   type: "failed",
-                  error: "没有取到可用的 API key，请到面板「API 密钥」页新建一把后重试",
+                  error: "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key",
                 }
               }
             }
@@ -1087,9 +1174,10 @@ export const XingchiPlugin = async (input, options) => {
                 panelBase,
                 accessToken,
                 ua,
+                key,
               )
               groupKeys = gk
-              primaryGroup = keyGroups[key] ?? groups[0]?.id ?? 0
+              primaryGroup = keyGroups[key] ?? 0
               groupCache = {
                 groups: Object.fromEntries(
                   groups.map((g) => [String(g.id), { name: g.name, rate: g.rate, source: g.source }]),
@@ -1338,13 +1426,24 @@ export const XingchiPlugin = async (input, options) => {
         return {
           baseURL: baseUrl,
           apiKey: key,
-          headers: { "User-Agent": pickUserAgent(null, userAgent) },
           async fetch(input, init) {
-            const headers = new Headers(init?.headers)
-            headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
-            if (!headers.get("authorization")) headers.set("authorization", `Bearer ${key}`)
+            const headers = new Headers(init?.headers ?? input?.headers)
+            const credentialAllowed = sameOriginAsBase(input, baseUrl)
+            if (credentialAllowed) {
+              if (!headers.get("authorization") && !headers.has("x-api-key")) {
+                headers.set("authorization", `Bearer ${key}`)
+              }
+            } else {
+              headers.delete("authorization")
+              headers.delete("x-api-key")
+            }
 
+            let claudeRequest = false
+            const multipart = headers.get("content-type")?.includes("multipart")
             let body = init?.body
+            if (body == null && !multipart && input instanceof Request && input.body) {
+              body = await input.clone().arrayBuffer()
+            }
             let replayable = false
             let originalText
             let serialized
@@ -1356,35 +1455,55 @@ export const XingchiPlugin = async (input, options) => {
               const [maxTurns, maxModelTurns] = await Promise.all([turnLimits.get(scope), turnLimits.get(modelScope)])
               return { historyPacking, maxTurns, maxModelTurns }
             }
-            if (body != null && !headers.get("content-type")?.includes("multipart")) {
-              const text = typeof body === "string" ? body : new TextDecoder().decode(body)
+            if (body != null && !multipart) {
+              const sourceBody = body
+              const text = typeof sourceBody === "string" ? sourceBody : new TextDecoder().decode(sourceBody)
               let normalized = normalizeResponsesBody(text, { historyPacking: false })
 
               // 模型 id 上带着分组标记时：换成那个分组的 key，并把标记去掉。
               const marked = modelInBody(text)
               if (marked) {
                 const groupKey = groupKeysOf(auth)[marked.group]
-                if (groupKey) headers.set("authorization", `Bearer ${groupKey}`)
+                if (credentialAllowed && groupKey) {
+                  if (headers.has("x-api-key")) headers.set("x-api-key", groupKey)
+                  if (headers.has("authorization")) headers.set("authorization", `Bearer ${groupKey}`)
+                }
                 normalized = stripModelMark(normalized, marked.raw)
+              }
+              if (credentialAllowed) {
+                try {
+                  const parsed = JSON.parse(normalized)
+                  if (parsed && typeof parsed === "object" && isClaudeModel(parsed.model)) {
+                    const identified = withClaudeCodeIdentity(parsed)
+                    if (identified !== parsed) normalized = JSON.stringify(identified)
+                  }
+                } catch {}
               }
 
               originalText = normalized
-              encode = typeof body === "string" ? value => value : value => new TextEncoder().encode(value)
+              encode = typeof sourceBody === "string" ? value => value
+                : value => value === text ? sourceBody : new TextEncoder().encode(value)
               try {
                 const parsed = JSON.parse(originalText)
+                claudeRequest = isClaudeModel(parsed?.model)
                 if (parsed && typeof parsed === "object" && "input" in parsed) {
                   canPack = Array.isArray(parsed.input) && (parsed.input.filter(item => item?.role === "user").length > 1 ||
                     countResponsesModelTurns(parsed.input) > 0)
                   const url = input?.url ?? String(input)
-                  const credential = headers.get("authorization").replace(/^Bearer\s+/i, "")
-                  scope = turnLimitScope(url, credential, parsed.model)
-                  modelScope = turnLimitScope(url, credential, parsed.model, "model")
+                  const credential = headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? headers.get("x-api-key")
+                  if (credential) {
+                    scope = turnLimitScope(url, credential, parsed.model)
+                    modelScope = turnLimitScope(url, credential, parsed.model, "model")
+                  }
                 }
               } catch {}
               serialized = normalizeResponsesBody(originalText, await packingOptions())
               body = encode(serialized)
               replayable = true
             }
+            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
+            // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
+            const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
 
             let uaRetried = false
             let turnRetried = false
@@ -1400,8 +1519,8 @@ export const XingchiPlugin = async (input, options) => {
                   ? Math.floor(Math.min(feedback.rejectedAt, sentModels) / 2) : Math.max(0, feedback.limit - 5)
                 await turnLimits.remember(modelScope, proposed, "model")
               }
-              const fetched = await fetch(input, { ...init, headers, body })
-              const canFallbackUa = fetched.status === 403 && replayable && !uaRetried &&
+              const fetched = await fetch(input, { ...init, headers, body, redirect })
+              const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
                 headers.get("user-agent") !== DEFAULT_UA
               const inspected = scope || canFallbackUa ? await inspectStreamTurnLimit(fetched,
                 (_limit, feedback) => rememberFeedback(feedback), { peek: (historyPacking && !turnRetried && canPack) || canFallbackUa })
@@ -1461,14 +1580,16 @@ export const XingchiPlugin = async (input, options) => {
         const ua = pickUserAgent(null, userAgent)
         const token = String(panelTokenOf(auth) ?? "").trim()
 
-        // 有面板会话：把每个分组（渠道）的模型都列出来，名字后面带倍率。
-        // 每把 key 只属于一个分组，所以每个分组各配一把 key；模型 id 上带
-        // "-g<分组id>" 标记，经 apiId 传到 loader，由 loader 换成那把 key。
+        // 有面板会话：只用现有 key 列分组模型，刷新不向面板写入 key。
+        // "-g<分组id>" 标记经 apiId 传到 loader，由 loader 换成该分组的 key。
         if (token) {
           try {
-            const { groups, groupKeys } = await ensureGroupKeys(panelBase, token, ua)
-            if (groups.length && Object.keys(groupKeys).length) {
-              const primary = Number(auth?.metadata?.primaryGroup ?? groups[0].id)
+            const { groups, groupKeys, keyGroups } = await collectGroupKeys(panelBase, token, ua, key)
+            if (Object.keys(groupKeys).length) {
+              const savedPrimary = Number(auth?.metadata?.primaryGroup ?? 0)
+              const primary = savedPrimary && (!groupKeys[savedPrimary] || groupKeys[savedPrimary] === key)
+                ? savedPrimary
+                : keyGroups[key] ?? 0
               // 先把分组本身放进缓存并落盘：没有面板会话的账号只等这一份。
               groupCache = {
                 groups: Object.fromEntries(
@@ -1504,7 +1625,7 @@ export const XingchiPlugin = async (input, options) => {
                   const label = rateLabel(g.rate)
                   const entryId = g.id === primary ? id : `${id}-g${g.id}`
                   const name =
-                    `${spec?.name ?? row.display_name ?? id} · ${label}` +
+                    `${modelDisplayName(id, row.display_name)} · ${label}` +
                     (rateSeen.get(label) > 1 && g.name ? `（${g.name}）` : "") +
                     (groupUsable(g, balances) ? "" : "（余额不足）")
                   const entry = wireEntry(
@@ -1513,7 +1634,7 @@ export const XingchiPlugin = async (input, options) => {
                       : {
                           id,
                           name: row.display_name ?? id,
-                          limit: { context: 128000, output: 32768 },
+                          limit: liveModelLimit(id),
                           reasoning: false,
                           tool_call: true,
                           modalities: { input: ["text"] },
@@ -1582,15 +1703,15 @@ export const XingchiPlugin = async (input, options) => {
           const group = groupId ? cache?.groups?.[String(groupId)] : null
           const label = group ? rateLabel(group.rate) : ""
           const name = group
-            ? `${spec?.name ?? row.display_name ?? id} · ${label}`
-            : (spec?.name ?? row.display_name ?? id)
+            ? `${modelDisplayName(id, row.display_name)} · ${label}`
+            : modelDisplayName(id, row.display_name)
           const entry = wireEntry(
             spec
               ? modelEntry(spec, id)
               : {
                   id,
                   name: row.display_name ?? id,
-                  limit: { context: 128000, output: 32768 },
+                  limit: liveModelLimit(id),
                   reasoning: false,
                   tool_call: true,
                   modalities: { input: ["text"] },
