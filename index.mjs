@@ -105,11 +105,16 @@ const MODELS = {
   "codex-auto-review": { name: "Codex Auto Review", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh", "max"] },
 }
 
-const CLAUDE_OPUS_MODELS = new Set(["claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"])
+const CLAUDE_OPUS_MODELS = {
+  "claude-opus-4-8": { name: "Claude Opus 4.8", context: 1000000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
+  "claude-opus-5": { name: "Claude Opus 5", context: 1000000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
+  "claude-opus-5-5": { name: "Claude Opus 5.5", context: 1000000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
+}
 
 function liveModelLimit(id) {
-  return CLAUDE_OPUS_MODELS.has(id)
-    ? { context: 1000000, output: 128000 }
+  const spec = CLAUDE_OPUS_MODELS[id]
+  return spec
+    ? { context: spec.context, output: spec.output }
     : { context: 128000, output: 32768 }
 }
 
@@ -530,9 +535,9 @@ function groupKeysOf(auth) {
 }
 
 // 把每组一把 key 记到账号里，loader 才知道请求该用哪把。
-async function saveGroupKeys(input, auth, groupKeys, primary) {
+async function saveGroupKeys(input, auth, groupKeys, primary, modelGroups) {
   try {
-    const metadata = { ...(auth?.metadata ?? {}), groupKeys, primaryGroup: primary }
+    const metadata = { ...(auth?.metadata ?? {}), groupKeys, primaryGroup: primary, modelGroups }
     await input?.client?.auth?.set?.({
       path: { id: PROVIDER },
       body: { ...auth, metadata },
@@ -706,10 +711,9 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
   if ("previous_response_id" in body) delete body.previous_response_id
   body.store = false
 
-  // 推理档位：上游只认 high 和 xhigh —— 它把 max 静默忽略（既不推理也不给摘要），
-  // 所以 max/ultra 落到 xhigh，那是它真正支持的最高档。magpie 的 fitEffort 会把
-  // ultra 映射成 max 发过来，一并落下来。
-  if (body.reasoning && typeof body.reasoning === "object") {
+  // GPT 推理档位：上游把 max 静默忽略，所以 max/ultra 落到 xhigh。
+  // Claude 支持自己的 effort，不套用 GPT 的降级和摘要规则。
+  if (!isClaudeModel(body.model) && body.reasoning && typeof body.reasoning === "object") {
     const effort = String(body.reasoning.effort ?? "").toLowerCase()
     let next = body.reasoning
     if (effort === "max" || effort === "ultra") next = { ...next, effort: "xhigh" }
@@ -1077,6 +1081,7 @@ export const XingchiPlugin = async (input, options) => {
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
   const turnLimits = createTurnLimitCache(magpieDir)
+  const groupRoutes = new Map()
 
   return {
     config: async (cfg) => {
@@ -1460,19 +1465,22 @@ export const XingchiPlugin = async (input, options) => {
               const text = typeof sourceBody === "string" ? sourceBody : new TextDecoder().decode(sourceBody)
               let normalized = normalizeResponsesBody(text, { historyPacking: false })
 
-              // 模型 id 上带着分组标记时：换成那个分组的 key，并把标记去掉。
               const marked = modelInBody(text)
-              if (marked) {
-                const groupKey = groupKeysOf(auth)[marked.group]
-                if (credentialAllowed && groupKey) {
-                  if (headers.has("x-api-key")) headers.set("x-api-key", groupKey)
-                  if (headers.has("authorization")) headers.set("authorization", `Bearer ${groupKey}`)
-                }
-                normalized = stripModelMark(normalized, marked.raw)
-              }
+              if (marked) normalized = stripModelMark(normalized, marked.raw)
               if (credentialAllowed) {
+                const currentAuth = await getAuth()
+                const routing = groupRoutes.get(apiKeyOf(currentAuth)) ?? currentAuth?.metadata ?? {}
                 try {
                   const parsed = JSON.parse(normalized)
+                  const group = marked?.group ?? routing.modelGroups?.[parsed?.model]
+                  const groupKey = routing.groupKeys?.[group]
+                  if (group && !groupKey) {
+                    return Response.json({ error: { code: "group_key_unavailable", message: "The API key for this Xingchi model group is unavailable. Refresh the model list or sign in again." } }, { status: 503 })
+                  }
+                  if (groupKey) {
+                    if (headers.has("x-api-key")) headers.set("x-api-key", groupKey)
+                    if (headers.has("authorization")) headers.set("authorization", `Bearer ${groupKey}`)
+                  }
                   if (parsed && typeof parsed === "object" && isClaudeModel(parsed.model)) {
                     const identified = withClaudeCodeIdentity(parsed)
                     if (identified !== parsed) normalized = JSON.stringify(identified)
@@ -1581,7 +1589,7 @@ export const XingchiPlugin = async (input, options) => {
         const token = String(panelTokenOf(auth) ?? "").trim()
 
         // 有面板会话：只用现有 key 列分组模型，刷新不向面板写入 key。
-        // "-g<分组id>" 标记经 apiId 传到 loader，由 loader 换成该分组的 key。
+        // 模型 ID 保持上游原名，分组路由单独记在账号元数据里。
         if (token) {
           try {
             const { groups, groupKeys, keyGroups } = await collectGroupKeys(panelBase, token, ua, key)
@@ -1614,16 +1622,19 @@ export const XingchiPlugin = async (input, options) => {
                 rateSeen.set(label, (rateSeen.get(label) ?? 0) + 1)
               }
 
-              for (const g of groups) {
+              const orderedGroups = [...groups].sort((a, b) =>
+                Number(groupUsable(b, balances)) - Number(groupUsable(a, balances)) ||
+                Number(b.id === primary) - Number(a.id === primary))
+              for (const g of orderedGroups) {
                 const gkey = groupKeys[g.id]
                 if (!gkey) continue
                 const rows = await listModelsForKey(gkey, ua)
                 for (const row of rows) {
                   const id = row?.id
-                  if (!id || id.startsWith("gpt-image")) continue
-                  const spec = MODELS[id]
+                  if (!id || id.startsWith("gpt-image") || Object.hasOwn(out, id)) continue
+                  const spec = MODELS[id] ?? CLAUDE_OPUS_MODELS[id]
                   const label = rateLabel(g.rate)
-                  const entryId = g.id === primary ? id : `${id}-g${g.id}`
+                  const entryId = id
                   const name =
                     `${modelDisplayName(id, row.display_name)} · ${label}` +
                     (rateSeen.get(label) > 1 && g.name ? `（${g.name}）` : "") +
@@ -1666,8 +1677,9 @@ export const XingchiPlugin = async (input, options) => {
                 setToolSupport(entry, value)
               })
 
-              // 每组一把 key，记在账号里，loader 才知道该用哪把。
-              await saveGroupKeys(input, auth, groupKeys, primary)
+              const modelGroups = Object.fromEntries(modelGroup)
+              groupRoutes.set(key, { groupKeys, modelGroups })
+              await saveGroupKeys(input, auth, groupKeys, primary, modelGroups)
               return out
             }
           } catch {
@@ -1698,7 +1710,7 @@ export const XingchiPlugin = async (input, options) => {
           const id = row?.id
           if (!id || id.startsWith("gpt-image")) continue
           ids.push(id)
-          const spec = MODELS[id]
+          const spec = MODELS[id] ?? CLAUDE_OPUS_MODELS[id]
           const groupId = cache?.models?.[id] ?? cache?.primary
           const group = groupId ? cache?.groups?.[String(groupId)] : null
           const label = group ? rateLabel(group.rate) : ""

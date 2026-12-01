@@ -143,6 +143,12 @@ test("max/ultra 落到 xhigh（上游只认 high 和 xhigh）", () => {
   }
 })
 
+test.each(["claude-opus-4-8", "claude-opus-5-g6", "claude-opus-5-5"])("Claude Responses 保留 max，不套 GPT 档位降级（%s）", (model) => {
+  const reasoning = { effort: "max" }
+  const out = JSON.parse(normalizeResponsesBody(JSON.stringify({ model, input: "hi", reasoning })))
+  expect(out.reasoning).toEqual(reasoning)
+})
+
 test("mapWithLimit 限制并发", async () => {
   let running = 0
   let peak = 0
@@ -1195,9 +1201,10 @@ test("面板 API Key 并发刷新模型只读取已有 key", async () => {
 })
 
 for (const panelSession of [false, true]) {
-  test(`Claude 模型显示友好名称（${panelSession ? "分组" : "API key"}）`, async () => {
+  test(`Claude 模型显示友好名称并声明推理档位（${panelSession ? "分组" : "API key"}）`, async () => {
     const original = globalThis.fetch
     const probed = []
+    let savedAuth
     const key = panelSession ? "fixture-names-group" : "fixture-names-direct"
     const cases = [
       ["claude-opus-4-8", "claude-opus-4-8", "Claude Opus 4.8"],
@@ -1222,13 +1229,17 @@ for (const panelSession of [false, true]) {
         }
         return Response.json({})
       }
-      const plugin = await XingchiPlugin({ client: { auth: { set: async () => {} } } }, {})
+      const plugin = await XingchiPlugin({ client: { auth: { set: async ({ body }) => { savedAuth = body } } } }, {})
       const auth = { type: "api", key }
       if (panelSession) auth.metadata = { accessToken: "jwt", primaryGroup: 3, groupKeys: { 6: key } }
       const models = await plugin.provider.models({ models: {} }, { auth })
       expect(probed).toEqual(["vendor-model-v2"])
+      if (panelSession) {
+        expect(savedAuth.metadata.modelGroups).toEqual(Object.fromEntries(cases.map(([id]) => [id, 6])))
+        expect(savedAuth.metadata.groupKeys).toEqual({ 6: key })
+      }
       for (const [id, , name] of cases) {
-        const apiId = panelSession ? `${id}-g6` : id
+        const apiId = id
         const entry = models[apiId]
         const isClaude = id.startsWith("claude-")
         expect(entry.name).not.toContain("（Claude Code 专用）")
@@ -1236,7 +1247,10 @@ for (const panelSession of [false, true]) {
         else expect(entry.name.split(" · ")[0]).toBe(name)
         expect(entry.id).toBe(apiId)
         expect(entry.api).toMatchObject({ id: apiId, npm: isClaude ? "@ai-sdk/anthropic" : "@ai-sdk/openai" })
-        expect(entry.capabilities.reasoning).toBe(false)
+        const supportsReasoning = id.startsWith("claude-opus-")
+        expect(entry.reasoning).toBe(supportsReasoning)
+        expect(entry.capabilities.reasoning).toBe(supportsReasoning)
+        expect(Object.keys(entry.variants)).toEqual(supportsReasoning ? ["low", "medium", "high", "xhigh", "max"] : [])
         expect(entry.limit).toEqual(id.startsWith("claude-opus-")
           ? { context: 1000000, output: 128000 }
           : { context: 128000, output: 32768 })
@@ -1319,19 +1333,17 @@ test("模型清单合并全部分组，名字后面带倍率", async () => {
       },
     )
     const ids = Object.keys(models)
-    // 主分组保持原 id，其它分组带 -g<分组id> 标记
+    // 所有分组使用上游原始 id，同名模型只保留主分组的一条。
     expect(ids).toContain("gpt-6.1-sol")
-    expect(ids).toContain("gpt-6.1-sol-g4")
-    expect(ids).toContain("gpt-5.6-sol-g4")
+    expect(ids).toContain("gpt-5.6-sol")
+    expect(ids.some(id => /-g\d+$/.test(id))).toBe(false)
     // 图片模型不列
     expect(ids.some((id) => id.startsWith("gpt-image"))).toBe(false)
     // 名字后面带倍率
     expect(models["gpt-6.1-sol"].name).toBe("GPT-6.1 Sol · 0.5x")
-    expect(models["gpt-6.1-sol-g4"].name).toBe("GPT-6.1 Sol · 1x")
-    expect(models["gpt-5.6-sol-g4"].name).toBe("GPT-5.6 Sol · 1x")
-    // api.id 带着分组标记，loader 据此换 key
-    expect(models["gpt-6.1-sol-g4"].api.id).toBe("gpt-6.1-sol-g4")
-    expect(models["gpt-5.6-sol-g4"].rate).toBe(1)
+    expect(models["gpt-5.6-sol"].name).toBe("GPT-5.6 Sol · 1x")
+    expect(models["gpt-5.6-sol"].api.id).toBe("gpt-5.6-sol")
+    expect(models["gpt-5.6-sol"].rate).toBe(1)
     // 内部形状：推理能力在 capabilities 里，否则 magpie 当成"这模型不推理"
     expect(models["gpt-6.1-sol"].capabilities.reasoning).toBe(true)
     // 所有目录匹配项都应同步为上游总上下文与输出规格。
@@ -1352,11 +1364,10 @@ test("模型清单合并全部分组，名字后面带倍率", async () => {
       ["gpt-5.3-codex-spark", 128000, 32000],
       ["gpt-5.2", 400000, 128000],
     ]) {
-      expect(models[id + "-g4"].limit).toEqual({ context, output })
+      expect(models[id].limit).toEqual({ context, output })
     }
-    expect(models["codex-auto-review-g4"].limit).toEqual({ context: 128000, output: 32768 })
+    expect(models["codex-auto-review"].limit).toEqual({ context: 128000, output: 32768 })
     expect(models["gpt-6.1-sol"].limit).toEqual({ context: 1050000, output: 128000 })
-    expect(models["gpt-6.1-sol-g4"].limit).toEqual({ context: 1050000, output: 128000 })
     expect(Object.keys(models["gpt-6.1-sol"].variants)).toEqual([
       "low",
       "medium",
@@ -1426,7 +1437,7 @@ test("工具探测限流时保留能力并允许下次重试", async () => {
   }
 })
 
-test("同名模型按各分组的 key 分别探测并缓存工具能力", async () => {
+test("同名模型选择主分组，工具能力只探测所选分组并缓存", async () => {
   const original = globalThis.fetch
   const probes = []
   try {
@@ -1469,19 +1480,15 @@ test("同名模型按各分组的 key 分别探测并缓存工具能力", async 
       const models = await plugin.provider.models({ models: {} }, { auth })
       expect(models["test-group-tool-capability"].tool_call).toBe(true)
       expect(models["test-group-tool-capability"].capabilities.toolcall).toBe(true)
-      expect(models["test-group-tool-capability-g32"].tool_call).toBe(false)
-      expect(models["test-group-tool-capability-g32"].capabilities.toolcall).toBe(false)
+      expect(Object.keys(models)).toEqual(["test-group-tool-capability"])
     }
-    expect(probes.sort()).toEqual([
-      "Bearer sk-test-group-tools-31",
-      "Bearer sk-test-group-tools-32",
-    ])
+    expect(probes).toEqual(["Bearer sk-test-group-tools-31"])
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("loader 用分组那把 key，并把标记从请求体去掉", async () => {
+test("loader 用内部模型路由选择分组 key，不改变公开模型 ID", async () => {
   const original = globalThis.fetch
   try {
     let seenAuth = null
@@ -1495,17 +1502,17 @@ test("loader 用分组那把 key，并把标记从请求体去掉", async () => 
     const loader = await plugin.auth.loader(async () => ({
       type: "api",
       key: "sk-main",
-      metadata: { groupKeys: { 4: "sk-group4" } },
+      metadata: { groupKeys: { 4: "sk-group4" }, modelGroups: { "gpt-5.6-sol": 4 } },
     }))
     await loader.fetch("https://api.xingchiapi.com/v1/responses", {
       method: "POST",
       headers: { authorization: "Bearer sk-main", "content-type": "application/json" },
-      body: JSON.stringify({ model: "gpt-5.6-sol-g4", input: "hi" }),
+      body: JSON.stringify({ model: "gpt-5.6-sol", input: "hi" }),
     })
     expect(seenAuth).toBe("Bearer sk-group4")
     expect(JSON.parse(seenBody).model).toBe("gpt-5.6-sol")
 
-    // 没有标记就用账号自己的 key
+    // 没有内部路由的模型仍用账号自己的 key
     seenAuth = null
     await loader.fetch("https://api.xingchiapi.com/v1/responses", {
       method: "POST",
@@ -1533,9 +1540,12 @@ test.each(["URL", "Request"])("Claude Code Messages 保留真实 UA、消息和�
     const loader = await plugin.auth.loader(async () => ({
       type: "api",
       key: "fixture-main",
-      metadata: { groupKeys: { 6: "fixture-group" } },
+      metadata: { groupKeys: { 6: "fixture-group" }, modelGroups: { "claude-opus-5": 6 } },
     }))
-    const message = { model: "claude-opus-5-g6", messages: [{ role: "user", content: "ping" }], max_tokens: 12 }
+    const message = {
+      model: "claude-opus-5", messages: [{ role: "user", content: "ping" }], max_tokens: 128,
+      thinking: { type: "adaptive" }, output_config: { effort: "max" },
+    }
     const init = {
       method: "POST",
       headers: { "user-agent": ua, "x-api-key": "fixture-main", "anthropic-version": "2023-06-01" },
