@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative } from "node:path"
 import { XingchiPlugin, _internal } from "../index.mjs"
-import { packResponsesHistory } from "../history.mjs"
+import { CURRENT_REQUEST_HEADER, packResponsesHistory } from "../history.mjs"
 import { createTurnLimitCache, turnLimitScope, TURN_LIMIT_TTL_MS } from "../turn-limits.mjs"
 
 const base = "https://api.xingchiapi.com/v1"
@@ -35,7 +35,8 @@ function toolConversation(turns) {
 }
 
 function reconstruct(input) {
-  return [...JSON.parse(input[0].content[1].text), ...input.slice(1)]
+  const text = input[0].content[1].text
+  return [...JSON.parse(text.startsWith(CURRENT_REQUEST_HEADER) ? input[0].content[2].text : text), ...input.slice(1)]
 }
 
 async function loader(options = {}, account = auth, directory) {
