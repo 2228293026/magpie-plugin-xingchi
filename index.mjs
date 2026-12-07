@@ -1022,6 +1022,318 @@ async function readPanelUsageWindows(input, auth, panelBase, ua) {
   return windows
 }
 
+// ---- 转盘抽奖 + 开盲盒 ---------------------------------------------------
+//
+// 面板 API（与签到同一套 JWT 鉴权）：
+//   GET  /api/v1/lottery              -> { enabled, available_tickets, available_blind_boxes,
+//                                          daily_limit, draws_today, remaining_today, reset_at, prizes, recent_draws }
+//   POST /api/v1/lottery/draw         -> { prize_index, prize_kind, prize_label, prize_amount,
+//                                          available_tickets, available_blind_boxes, draws_today, remaining_today }
+//   GET  /api/v1/lottery/blind-box    -> { enabled, available, prizes, wheel_chance, reset_at }
+//   POST /api/v1/lottery/blind-box/open -> { prize_kind, prize_amount, available }
+//
+// 规则：每消耗 500 额度得 1 次抽奖机会，每周一 0 点（北京时间）清零，不抽就浪费；
+// 转盘每次 5% 概率给「盲盒次数+1」。奖品种类 kind：balance（余额）/ dedicated（专属额度）/ blind_box。
+// 错误码：LOTTERY_NO_TICKET / LOTTERY_DAILY_LIMIT / LOTTERY_BUSY / BLIND_BOX_NO_CHANCE。
+//
+// 单步：这一轮最多抽一次（或开一个盒），绝不连着发请求。
+//
+// 抽奖不是一次性抽完：真人不会同一秒连抽 N 次，面板的「最近战绩」一眼能看出异常。
+// 所以改成由 usage 钩子驱动，每次只做一个动作，两次动作至少间隔 2 小时，
+// 不会同一秒连抽。间隔由调用方的落盘时间戳控制（见 lotteryGate）。
+//
+// 返回本次动作的结果（draws/boxes 是 0 或 1），失败不抛。
+async function stepLottery(panelBase, token, ua) {
+  const out = {
+    enabled: true,
+    action: "", // "draw" | "box" | ""
+    balance: 0, // 本次抽到的余额
+    blindTicket: 0, // 本次抽到「盲盒次数+1」
+    boxBalance: 0, // 本次开到的余额
+    boxDedicated: 0, // 本次开到的专属额度
+    ticketsLeft: 0, // 动作后还剩多少抽奖次数
+    boxesLeft: 0, // 动作后还剩多少盲盒
+    errors: [],
+  }
+  if (!token) return { ...out, enabled: false }
+
+  const call = async (path, method = "GET") => {
+    try {
+      return await panelRequest(panelBase, path, { token, method, ua })
+    } catch (err) {
+      return { ok: false, status: 0, reason: "NETWORK", message: String(err?.message ?? err) }
+    }
+  }
+  // 抽奖/开盒遇到 LOTTERY_BUSY 时退避重试几次；其他错误直接交给调用方判断。
+  const busyRetry = async (fn, tries = 3) => {
+    let last
+    for (let i = 0; i < tries; i++) {
+      last = await fn()
+      if (last.ok || last.reason !== "LOTTERY_BUSY") return last
+      await new Promise((r) => setTimeout(r, 400 * (i + 1)))
+    }
+    return last
+  }
+
+  const status = await call("/lottery")
+  if (!status.ok) {
+    out.errors.push(status.message ?? `HTTP ${status.status}`)
+    return { ...out, enabled: false }
+  }
+  if (status.data?.enabled === false) return { ...out, enabled: false }
+
+  let tickets = Number(status.data?.available_tickets) || 0
+  let boxes = Number(status.data?.available_blind_boxes) || 0
+  const dailyLimit = Number(status.data?.daily_limit) || 0
+  const drawsToday = Number(status.data?.draws_today) || 0
+  out.ticketsLeft = tickets
+  out.boxesLeft = boxes
+
+  // 优先开盒：盲盒是抽奖附带的，先开掉不占抽奖节奏；没盒可开再抽转盘。
+  // 每轮只做一个动作，间隔交给调用方控制。
+  if (boxes > 0) {
+    const info = await call("/lottery/blind-box")
+    if (info.ok && typeof info.data?.available === "number") boxes = info.data.available
+    if (boxes > 0) {
+      const open = await busyRetry(() => call("/lottery/blind-box/open", "POST"))
+      if (open.ok) {
+        out.action = "box"
+        const kind = open.data?.prize_kind
+        const amount = Number(open.data?.prize_amount) || 0
+        if (kind === "dedicated") out.boxDedicated = amount
+        else out.boxBalance = amount
+        out.boxesLeft = typeof open.data?.available === "number" ? open.data.available : Math.max(0, boxes - 1)
+      } else if (open.reason !== "BLIND_BOX_NO_CHANCE") {
+        out.errors.push(open.message ?? `HTTP ${open.status}`)
+      }
+      return out
+    }
+  }
+
+  if (tickets > 0 && !(dailyLimit > 0 && drawsToday >= dailyLimit)) {
+    const draw = await busyRetry(() => call("/lottery/draw", "POST"))
+    if (draw.ok) {
+      out.action = "draw"
+      const kind = draw.data?.prize_kind
+      const amount = Number(draw.data?.prize_amount) || 0
+      if (kind === "blind_box") out.blindTicket = 1
+      else out.balance = amount
+      out.ticketsLeft = typeof draw.data?.available_tickets === "number"
+        ? draw.data.available_tickets
+        : Math.max(0, tickets - 1)
+      out.boxesLeft = typeof draw.data?.available_blind_boxes === "number"
+        ? draw.data.available_blind_boxes
+        : out.boxesLeft
+    } else if (draw.reason !== "LOTTERY_NO_TICKET" && draw.reason !== "LOTTERY_DAILY_LIMIT") {
+      out.errors.push(draw.message ?? `HTTP ${draw.status}`)
+    }
+  }
+  return out
+}
+
+// 把单步结果拼成一句中文，没有动作时返回空串。
+function lotteryMessage(r) {
+  if (!r || r.enabled === false) return ""
+  if (r.action === "box") {
+    const bal = r.boxBalance > 0 ? `${r.boxBalance} 额度` : ""
+    const ded = r.boxDedicated > 0 ? `${r.boxDedicated} 专属额度` : ""
+    const gain = [bal, ded].filter(Boolean).join(" + ")
+    return `开盲盒${gain ? `得 ${gain}` : ""}`
+  }
+  if (r.action === "draw") {
+    if (r.blindTicket > 0) return "转盘抽到盲盒次数+1"
+    return r.balance > 0 ? `转盘抽到 ${r.balance} 额度` : ""
+  }
+  return ""
+}
+
+// 抽奖节流：同一账号两次动作之间至少间隔 minGapMs。
+//   - LOTTERY_MIN_GAP_MS：因「消费增长、可能有新机会」而抽时的间隔（2 小时）。
+//   - PENDING_MIN_GAP_MS：清已确认存在的剩余票/盒时的间隔（3 分钟，尽快清完）。
+// 时间戳落在 magpie 配置目录的一个小文件里，进程重启也记得上次抽到哪儿，
+// 不会因为重启就同一秒连抽。多账号按 accountKey 分开记。
+const LOTTERY_GATE_FILE = "xingchi-lottery-gate.json"
+const LOTTERY_MIN_GAP_MS = 2 * 60 * 60 * 1000
+const PENDING_MIN_GAP_MS = 3 * 60 * 1000
+let lotteryGateCache = null
+let lotteryGateWriting = null
+// 读一次面板抽奖状态，供用量卡片显示。不发动作。
+async function readLotteryWindow(panelBase, token, ua) {
+  if (!token) return null
+  let res
+  try {
+    res = await panelRequest(panelBase, "/lottery", { token, ua, signal: AbortSignal.timeout(3000) })
+  } catch {
+    return null
+  }
+  if (!res.ok || res.data?.enabled === false) return null
+  const tickets = Number(res.data?.available_tickets) || 0
+  const boxes = Number(res.data?.available_blind_boxes) || 0
+  const resetAt = typeof res.data?.reset_at === "string" ? res.data.reset_at : ""
+  const totalTickets = Number(res.data?.total_tickets) || 0
+  const parts = []
+  if (tickets > 0) parts.push(`可抽 ${tickets} 次`)
+  if (boxes > 0) parts.push(`待开盲盒 ${boxes} 个`)
+  return {
+    name: "转盘抽奖",
+    display: parts.length ? parts.join(" · ") : `本周已抽完（共 ${totalTickets} 次）`,
+    ...(resetAt ? { resetsAt: resetAt } : {}),
+    aside: true,
+  }
+}
+// 由 usage 钩子驱动，但**只在账号真的产生新消费时才抽**，不是定时盯着面板。
+//
+// 星驰的规则是「每消耗 500 额度得 1 次抽奖机会」，机会只会随消费增加。usage
+// 钩子每次带着账号累计消费（spent），跟上次记下的值比较：
+//   - 没涨、也没有待抽/待开的次数 → 连抽奖接口都不碰，直接用缓存的状态卡片；
+//   - 涨了 → 可能有新机会，才查一次 /lottery 并抽一次；
+//   - 还有待抽次数（上次没抽完 / 抽到盲盒）→ 每次轮询最多清一个，直到清空。
+// 面板的「约 2 分钟后计入」意味着消费后立刻查可能还看不到新票，所以没抽到时
+// 留几次重试（每轮间隔 2 小时，最多 3 次），之后才推进 spent 不再追。
+//
+// 返回要挂到用量卡片的窗口，或 null。
+async function tickLottery(input, auth, panelBase, ua, spent) {
+  const token = String(panelTokenOf(auth) ?? "").trim()
+  if (!token) return null
+
+  const gate = await readLotteryGate()
+  const key = emailOf(auth) || apiKeyOf(auth) || "default"
+  const now = Date.now()
+  const entry = gate[key] && typeof gate[key] === "object" ? { ...gate[key] } : {}
+  const lastAt = Number(entry.at) || 0
+  const lastSpent = Number(entry.spent)
+  const spentNow = Number(spent)
+  const pendingTickets = Number(entry.tickets) || 0
+  const pendingBoxes = Number(entry.boxes) || 0
+  const retries = Number(entry.retries) || 0
+
+  const spentGrew = Number.isFinite(spentNow) && (!Number.isFinite(lastSpent) || spentNow > lastSpent + 1e-6)
+  const hasPending = pendingTickets > 0 || pendingBoxes > 0
+
+  // 没有新消费、也没有待抽/待开的次数：完全不碰抽奖接口。
+  // 只有缓存的显示卡片太旧（>30 分钟，比如跨了周一重置）才刷新一次状态（单次 GET）。
+  if (!spentGrew && !hasPending) {
+    const winAt = Number(entry.winAt) || 0
+    if (entry.window && now - winAt < 30 * 60 * 1000) return entry.window
+    const win = await readLotteryWindow(panelBase, token, ua)
+    if (win) {
+      entry.window = win
+      entry.winAt = now
+      gate[key] = entry
+      await writeLotteryGate({ ...gate })
+    }
+    return win ?? entry.window ?? null
+  }
+  // 有原因要动。已确认存在的剩余票/盒是「待办」——尽快清掉，别拖到周一清零；
+  // 只是「消费涨了可能有新机会」才用 2 小时长间隔，避免频繁碰面板。
+  const gap = hasPending ? PENDING_MIN_GAP_MS : LOTTERY_MIN_GAP_MS
+  if (now - lastAt < gap) return entry.window ?? null
+
+  let step
+  try {
+    step = await stepLottery(panelBase, token, ua)
+  } catch {
+    entry.at = now
+    gate[key] = entry
+    await writeLotteryGate({ ...gate })
+    return entry.window ?? null
+  }
+  // 会话过期：拿 refresh_token 换新令牌后重试一次。
+  if (step.errors?.some((e) => /401|未登录|unauthor/i.test(String(e)))) {
+    const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua)
+    if (renewed && !renewed.dead) {
+      await persistPanelSession(input, auth, renewed)
+      try {
+        step = await stepLottery(panelBase, renewed.accessToken, ua)
+      } catch {
+        // 重试也失败：本轮作罢
+      }
+    }
+  }
+
+  const acted = step.action === "box" || step.action === "draw"
+  const leftTickets = Number(step.ticketsLeft) || 0
+  const leftBoxes = Number(step.boxesLeft) || 0
+
+  entry.at = now
+  entry.tickets = leftTickets
+  entry.boxes = leftBoxes
+
+  // 有新消费但没抽到任何东西、也没剩余次数：多半是这笔消费不计入抽奖
+  // （面板按「本周实际扣除的余额」统计，订阅计费不计入），也可能面板还没计入。
+  // 2 小时间隔下延迟早不是问题，最多再给一轮确认（共 2 次），之后推进 spent 不再追。
+  if (spentGrew && !acted && leftTickets === 0 && leftBoxes === 0 && retries < 1) {
+    entry.retries = retries + 1
+  } else {
+    entry.retries = 0
+    if (Number.isFinite(spentNow)) entry.spent = spentNow
+  }
+
+  const msg = lotteryMessage(step)
+  let win
+  if (msg) {
+    win = { name: "转盘抽奖", display: msg, aside: true }
+  } else if (leftTickets > 0 || leftBoxes > 0) {
+    win = await readLotteryWindow(panelBase, token, ua)
+  } else {
+    win = entry.window ?? null
+  }
+  if (win) {
+    entry.window = win
+    entry.winAt = now
+  }
+  gate[key] = entry
+  await writeLotteryGate({ ...gate })
+  return win ?? null
+}
+
+function lotteryGatePath() {
+  if (!magpieDir) return null
+  return joinPath(magpieDir, LOTTERY_GATE_FILE)
+}
+
+// 缓存绑定到它来自的路径：换目录（不同 magpie 实例/测试）时重新读，避免串味。
+let lotteryGateCachePath = null
+
+// 清掉内存缓存，强制下次从磁盘重读（测试用；运行期不需要）。
+function resetLotteryGateCache() {
+  lotteryGateCache = null
+  lotteryGateCachePath = null
+}
+
+async function readLotteryGate() {
+  const path = lotteryGatePath()
+  if (lotteryGateCache && lotteryGateCachePath === path) return lotteryGateCache
+  if (!path) {
+    lotteryGateCachePath = path
+    return (lotteryGateCache = {})
+  }
+  try {
+    const data = JSON.parse(await readFile(path, "utf8"))
+    lotteryGateCache = data && typeof data === "object" ? data : {}
+  } catch {
+    lotteryGateCache = {}
+  }
+  lotteryGateCachePath = path
+  return lotteryGateCache
+}
+
+async function writeLotteryGate(data) {
+  lotteryGateCache = data
+  const path = lotteryGatePath()
+  lotteryGateCachePath = path
+  if (!path) return
+  // 串行化写盘，避免并发 usage 调用交错写坏文件。
+  lotteryGateWriting = (lotteryGateWriting ?? Promise.resolve()).then(async () => {
+    try {
+      await writeFile(path, JSON.stringify(data))
+    } catch {
+      // 写盘失败：下次再试，不影响本次结果
+    }
+  })
+  await lotteryGateWriting
+}
+
 // 三种登录方式下凭据存放的位置不一样，这里统一读出来：
 //   - api 型（粘贴 API key）：key = 网关 key，metadata.accessToken = 面板令牌
 //   - oauth 型（浏览器登录）：access = 网关 key，panelToken = 面板令牌
@@ -1050,6 +1362,11 @@ export const _internal = {
   probeToolSupport,
   mapWithLimit,
   classifyCheckin,
+  stepLottery,
+  lotteryMessage,
+  tickLottery,
+  readLotteryWindow,
+  resetLotteryGateCache,
   extractList,
   parseTokenInput,
   apiKeyOf,
@@ -1300,6 +1617,16 @@ export const XingchiPlugin = async (input, options) => {
           }
 
           windows.push(...await readPanelUsageWindows(input, auth, panelBase, ua))
+
+          // 转盘抽奖：只在账号累计消费比上次多（有新额度被消耗、可能产生新机会）
+          // 时才去抽一次；没消费就完全不碰抽奖接口。2 小时最小间隔兜底，
+          // 失败绝不影响额度展示。
+          try {
+            const lotWin = await tickLottery(input, auth, panelBase, ua, spent)
+            if (lotWin) windows.push(lotWin)
+          } catch {
+            // 忽略
+          }
 
           const out = { plan: u?.planName ?? u?.mode ?? null, windows }
 
