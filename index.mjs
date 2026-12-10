@@ -34,6 +34,7 @@ import { openBrowserSession } from "./browser.mjs"
 import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
+import { recoveryFailure, recoveryPlan, recoveryRequestAllowed, recoveryTransportFailure, readRecoveryJSON, waitForRecovery } from "./recovery.mjs"
 
 const PROVIDER = "xingchi"
 const BASE_URL = "https://api.xingchiapi.com/v1"
@@ -1450,6 +1451,7 @@ export const XingchiPlugin = async (input, options) => {
   // Responses 可选预设 UA；Claude 请求沿用真实客户端发送的 UA。
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
+  const upstreamRecovery = options?.upstreamRecovery === true
   const turnLimits = createTurnLimitCache(magpieDir)
   const groupRoutes = new Map()
 
@@ -1894,6 +1896,22 @@ export const XingchiPlugin = async (input, options) => {
             // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
             const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
 
+            const canRecover = upstreamRecovery && replayable && credentialAllowed &&
+              recoveryRequestAllowed(input, init, baseUrl, serialized)
+            const signal = init?.signal ?? input?.signal
+            const recoveryState = { attempts: 0, loopRetried: false, waitedMs: 0 }
+            const recover = async (failure, response) => {
+              if (!canRecover) return false
+              signal?.throwIfAborted()
+              const plan = recoveryPlan(failure, recoveryState, response?.headers.get("retry-after"))
+              if (!plan) return false
+              recoveryState.attempts++
+              recoveryState.loopRetried ||= plan.loop
+              recoveryState.waitedMs += plan.delay
+              if (response?.body) await response.body.cancel().catch(() => {})
+              await waitForRecovery(plan.delay, signal)
+              return true
+            }
             let uaRetried = false
             let turnRetried = false
             for (;;) {
@@ -1908,27 +1926,56 @@ export const XingchiPlugin = async (input, options) => {
                   ? Math.floor(Math.min(feedback.rejectedAt, sentModels) / 2) : Math.max(0, feedback.limit - 5)
                 await turnLimits.remember(modelScope, proposed, "model")
               }
-              const fetched = await fetch(input, { ...init, headers, body, redirect })
+              let fetched
+              try {
+                if (canRecover) signal?.throwIfAborted()
+                fetched = await fetch(input, { ...init, headers, body, redirect })
+              } catch (error) {
+                if (await recover(recoveryTransportFailure(error))) continue
+                throw error
+              }
               const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
                 headers.get("user-agent") !== DEFAULT_UA
-              const inspected = scope || canFallbackUa ? await inspectStreamTurnLimit(fetched,
-                (_limit, feedback) => rememberFeedback(feedback), { peek: (historyPacking && !turnRetried && canPack) || canFallbackUa })
-                : { response: fetched }
+              let inspected
+              try {
+                inspected = scope || canFallbackUa || canRecover ? await inspectStreamTurnLimit(fetched,
+                  (_limit, feedback) => rememberFeedback(feedback), {
+                    peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || canRecover,
+                    recovery: canRecover,
+                  }) : { response: fetched }
+              } catch (error) {
+                // 仅预读阶段抛出的连接错误可恢复；此时还没有向客户端交付输出。
+                if (await recover(recoveryTransportFailure(error))) continue
+                throw error
+              }
               const res = inspected.response
               let feedback = inspected.feedback
               let clientNotAllowed = inspected.errorCode === "client_not_allowed"
               let outputStarted = false
+              let failure = inspected.failure
               if (replayable && feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
                   (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
-                const peek = await res.clone().text()
-                // 两种网关拒绝各重试一次；不重试配额、网络或普通上游失败。
-                clientNotAllowed ||= peek.includes("client_not_allowed")
                 let error
-                try { error = JSON.parse(peek) } catch {}
+                if (canRecover) {
+                  error = await readRecoveryJSON(res, signal)
+                  clientNotAllowed ||= recoveryFailure(error)?.code === "client_not_allowed"
+                  // 无法完整读取/解析的正文不作故障恢复判定；成功响应永远不重试。
+                  if (error !== undefined && error?.status !== "completed" && error?.response?.status !== "completed") {
+                    failure = recoveryFailure(error, res.ok ? undefined : "error")
+                    if (failure || !res.ok) failure = { ...failure, status: failure?.status ?? res.status }
+                  }
+                } else {
+                  const peek = await res.clone().text()
+                  // 两种网关拒绝各重试一次；默认不重试普通上游失败。
+                  clientNotAllowed ||= peek.includes("client_not_allowed")
+                  try { error = JSON.parse(peek) } catch {}
+                }
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
                 const output = error?.response?.output ?? error?.output
-                outputStarted = Array.isArray(output) && output.length > 0
+                outputStarted = Array.isArray(output) && output.length > 0 || canRecover && (
+                  typeof error?.output_text === "string" && error.output_text.length > 0 ||
+                  Array.isArray(error?.choices) && error.choices.length > 0)
               }
               if (canFallbackUa && clientNotAllowed && !outputStarted) {
                 uaRetried = true
@@ -1954,6 +2001,8 @@ export const XingchiPlugin = async (input, options) => {
                   }
                 }
               }
+              if (canRecover && feedback === undefined && !outputStarted && failure &&
+                  await recover({ ...failure, status: failure.status ?? res.status }, res)) continue
               return res
             }
           },
