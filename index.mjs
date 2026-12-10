@@ -24,7 +24,9 @@
 //    JWT 鉴权（不是 API key）。面板登录本身被 Cloudflare Turnstile 守着，
 //    无法程序化登录，只能由用户从浏览器里复制令牌过来（见下面的「网页令牌」）。
 
-import { readFile, writeFile } from "node:fs/promises"
+import { readFile, writeFile, rename, rm } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -974,12 +976,11 @@ async function browserAuthorize({ panelBase, userAgent }) {
 }
 
 // 面板数据只用于账号卡片展示，不参与路由。
-async function readPanelUsageWindows(input, auth, panelBase, ua) {
+async function readPanelUsageWindows(input, auth, panelBase, ua, signal = AbortSignal.timeout(3000)) {
   const token = String(panelTokenOf(auth) ?? "").trim()
-  if (!token) return []
+  if (!token) return { windows: [], auth }
 
   // 网关用量请求最多 15 秒；面板读取和续期共享 3 秒，给宿主的 20 秒上限留余量。
-  const signal = AbortSignal.timeout(3000)
   const read = (path, token) => panelRequest(panelBase, path, { token, ua, signal }).catch(() => null)
   let [checkin, profile] = await Promise.all([
     read("/user/checkin", token),
@@ -989,6 +990,7 @@ async function readPanelUsageWindows(input, auth, panelBase, ua) {
     const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
     if (renewed) {
       await persistPanelSession(input, auth, renewed)
+      auth = renewedPanelAuth(auth, renewed)
       const [nextCheckin, nextProfile] = await Promise.all([
         checkin?.ok ? checkin : read("/user/checkin", renewed.accessToken),
         read("/user/profile", renewed.accessToken),
@@ -1019,7 +1021,16 @@ async function readPanelUsageWindows(input, auth, panelBase, ua) {
   if (Number.isFinite(dedicated)) {
     windows.push({ name: "专属额度", display: `${dedicated.toFixed(2)} 额度`, aside: true })
   }
-  return windows
+  return { windows, auth }
+}
+
+function renewedPanelAuth(auth, renewed) {
+  return {
+    ...auth,
+    panelToken: renewed.accessToken,
+    refresh: renewed.refreshToken,
+    metadata: { ...auth?.metadata, panelToken: renewed.accessToken, refreshToken: renewed.refreshToken },
+  }
 }
 
 // ---- 转盘抽奖 + 开盲盒 ---------------------------------------------------
@@ -1038,14 +1049,14 @@ async function readPanelUsageWindows(input, auth, panelBase, ua) {
 //
 // 单步：这一轮最多抽一次（或开一个盒），绝不连着发请求。
 //
-// 抽奖不是一次性抽完：真人不会同一秒连抽 N 次，面板的「最近战绩」一眼能看出异常。
-// 所以改成由 usage 钩子驱动，每次只做一个动作，两次动作至少间隔 2 小时，
-// 不会同一秒连抽。间隔由调用方的落盘时间戳控制（见 lotteryGate）。
+// usage 钩子驱动，每次只做一个动作；间隔由调用方的落盘时间戳控制。
 //
 // 返回本次动作的结果（draws/boxes 是 0 或 1），失败不抛。
-async function stepLottery(panelBase, token, ua) {
+async function stepLottery(panelBase, token, ua, signal = AbortSignal.timeout(3000)) {
   const out = {
     enabled: true,
+    statusKnown: false,
+    status: 0,
     action: "", // "draw" | "box" | ""
     balance: 0, // 本次抽到的余额
     blindTicket: 0, // 本次抽到「盲盒次数+1」
@@ -1059,7 +1070,8 @@ async function stepLottery(panelBase, token, ua) {
 
   const call = async (path, method = "GET") => {
     try {
-      return await panelRequest(panelBase, path, { token, method, ua })
+      signal.throwIfAborted()
+      return await panelRequest(panelBase, path, { token, method, ua, signal })
     } catch (err) {
       return { ok: false, status: 0, reason: "NETWORK", message: String(err?.message ?? err) }
     }
@@ -1069,17 +1081,19 @@ async function stepLottery(panelBase, token, ua) {
     let last
     for (let i = 0; i < tries; i++) {
       last = await fn()
-      if (last.ok || last.reason !== "LOTTERY_BUSY") return last
-      await new Promise((r) => setTimeout(r, 400 * (i + 1)))
+      if (panelSucceeded(last) || last.reason !== "LOTTERY_BUSY" || i === tries - 1) return last
+      try { await delay(400 * (i + 1), undefined, { signal }) } catch { return last }
     }
     return last
   }
 
   const status = await call("/lottery")
-  if (!status.ok) {
+  out.status = status.status
+  if (!panelSucceeded(status)) {
     out.errors.push(status.message ?? `HTTP ${status.status}`)
     return { ...out, enabled: false }
   }
+  out.statusKnown = true
   if (status.data?.enabled === false) return { ...out, enabled: false }
 
   let tickets = Number(status.data?.available_tickets) || 0
@@ -1093,17 +1107,27 @@ async function stepLottery(panelBase, token, ua) {
   // 每轮只做一个动作，间隔交给调用方控制。
   if (boxes > 0) {
     const info = await call("/lottery/blind-box")
-    if (info.ok && typeof info.data?.available === "number") boxes = info.data.available
+    if (!panelSucceeded(info)) {
+      out.status = info.status
+      out.errors.push(info.message ?? `HTTP ${info.status}`)
+      return out
+    }
+    if (info.data?.enabled === false) return out
+    if (typeof info.data?.available === "number") boxes = info.data.available
+    out.boxesLeft = boxes
     if (boxes > 0) {
       const open = await busyRetry(() => call("/lottery/blind-box/open", "POST"))
-      if (open.ok) {
+      out.status = open.status
+      if (panelSucceeded(open)) {
         out.action = "box"
         const kind = open.data?.prize_kind
         const amount = Number(open.data?.prize_amount) || 0
         if (kind === "dedicated") out.boxDedicated = amount
         else out.boxBalance = amount
         out.boxesLeft = typeof open.data?.available === "number" ? open.data.available : Math.max(0, boxes - 1)
-      } else if (open.reason !== "BLIND_BOX_NO_CHANCE") {
+      } else if (open.reason === "BLIND_BOX_NO_CHANCE") {
+        out.boxesLeft = 0
+      } else {
         out.errors.push(open.message ?? `HTTP ${open.status}`)
       }
       return out
@@ -1112,7 +1136,8 @@ async function stepLottery(panelBase, token, ua) {
 
   if (tickets > 0 && !(dailyLimit > 0 && drawsToday >= dailyLimit)) {
     const draw = await busyRetry(() => call("/lottery/draw", "POST"))
-    if (draw.ok) {
+    out.status = draw.status
+    if (panelSucceeded(draw)) {
       out.action = "draw"
       const kind = draw.data?.prize_kind
       const amount = Number(draw.data?.prize_amount) || 0
@@ -1124,7 +1149,9 @@ async function stepLottery(panelBase, token, ua) {
       out.boxesLeft = typeof draw.data?.available_blind_boxes === "number"
         ? draw.data.available_blind_boxes
         : out.boxesLeft
-    } else if (draw.reason !== "LOTTERY_NO_TICKET" && draw.reason !== "LOTTERY_DAILY_LIMIT") {
+    } else if (draw.reason === "LOTTERY_NO_TICKET") {
+      out.ticketsLeft = 0
+    } else if (draw.reason !== "LOTTERY_DAILY_LIMIT") {
       out.errors.push(draw.message ?? `HTTP ${draw.status}`)
     }
   }
@@ -1155,22 +1182,25 @@ function lotteryMessage(r) {
 const LOTTERY_GATE_FILE = "xingchi-lottery-gate.json"
 const LOTTERY_MIN_GAP_MS = 2 * 60 * 60 * 1000
 const PENDING_MIN_GAP_MS = 3 * 60 * 1000
-let lotteryGateCache = null
-let lotteryGateWriting = null
+const lotteryStores = new Map()
 // 读一次面板抽奖状态，供用量卡片显示。不发动作。
-async function readLotteryWindow(panelBase, token, ua) {
+async function readLotteryWindow(panelBase, token, ua, signal = AbortSignal.timeout(3000)) {
   if (!token) return null
   let res
   try {
-    res = await panelRequest(panelBase, "/lottery", { token, ua, signal: AbortSignal.timeout(3000) })
+    res = await panelRequest(panelBase, "/lottery", { token, ua, signal })
   } catch {
     return null
   }
-  if (!res.ok || res.data?.enabled === false) return null
-  const tickets = Number(res.data?.available_tickets) || 0
-  const boxes = Number(res.data?.available_blind_boxes) || 0
-  const resetAt = typeof res.data?.reset_at === "string" ? res.data.reset_at : ""
-  const totalTickets = Number(res.data?.total_tickets) || 0
+  if (!panelSucceeded(res) || res.data?.enabled === false) return null
+  return lotteryWindow(res.data)
+}
+
+function lotteryWindow(data) {
+  const tickets = Number(data?.available_tickets) || 0
+  const boxes = Number(data?.available_blind_boxes) || 0
+  const resetAt = typeof data?.reset_at === "string" ? data.reset_at : ""
+  const totalTickets = Number(data?.total_tickets) || 0
   const parts = []
   if (tickets > 0) parts.push(`可抽 ${tickets} 次`)
   if (boxes > 0) parts.push(`待开盲盒 ${boxes} 个`)
@@ -1185,19 +1215,32 @@ async function readLotteryWindow(panelBase, token, ua) {
 //
 // 星驰的规则是「每消耗 500 额度得 1 次抽奖机会」，机会只会随消费增加。usage
 // 钩子每次带着账号累计消费（spent），跟上次记下的值比较：
-//   - 没涨、也没有待抽/待开的次数 → 连抽奖接口都不碰，直接用缓存的状态卡片；
+//   - 没涨、也没有待抽/待开的次数 → 使用状态卡片缓存，每 30 分钟最多刷新一次；
 //   - 涨了 → 可能有新机会，才查一次 /lottery 并抽一次；
 //   - 还有待抽次数（上次没抽完 / 抽到盲盒）→ 每次轮询最多清一个，直到清空。
 // 面板的「约 2 分钟后计入」意味着消费后立刻查可能还看不到新票，所以没抽到时
-// 留几次重试（每轮间隔 2 小时，最多 3 次），之后才推进 spent 不再追。
+// 留一轮确认（每轮间隔 2 小时），之后才推进 spent 不再追。
 //
 // 返回要挂到用量卡片的窗口，或 null。
-async function tickLottery(input, auth, panelBase, ua, spent) {
-  const token = String(panelTokenOf(auth) ?? "").trim()
+async function tickLottery(input, auth, panelBase, ua, spent, signal = AbortSignal.timeout(3000)) {
+  if (!panelTokenOf(auth)) return null
+  const store = await readLotteryGate(input?.directory ?? input?.worktree ?? magpieDir)
+  const key = emailOf(auth) || apiKeyOf(auth) || "default"
+  // 锁住检查、动作和落盘的完整过程，不能只串行化最后的写文件。
+  const previous = store.accounts.get(key) ?? Promise.resolve()
+  const current = previous.catch(() => {}).then(() => runLotteryTick(store, key, input, auth, panelBase, ua, spent, signal))
+  store.accounts.set(key, current)
+  try { return await current } finally {
+    if (store.accounts.get(key) === current) store.accounts.delete(key)
+  }
+}
+
+async function runLotteryTick(store, key, input, auth, panelBase, ua, spent, signal) {
+  let token = String(panelTokenOf(auth) ?? "").trim()
   if (!token) return null
 
-  const gate = await readLotteryGate()
-  const key = emailOf(auth) || apiKeyOf(auth) || "default"
+  const gate = store.entries
+  if (signal.aborted) return gate[key]?.window ?? null
   const now = Date.now()
   const entry = gate[key] && typeof gate[key] === "object" ? { ...gate[key] } : {}
   const lastAt = Number(entry.at) || 0
@@ -1210,17 +1253,21 @@ async function tickLottery(input, auth, panelBase, ua, spent) {
   const spentGrew = Number.isFinite(spentNow) && (!Number.isFinite(lastSpent) || spentNow > lastSpent + 1e-6)
   const hasPending = pendingTickets > 0 || pendingBoxes > 0
 
-  // 没有新消费、也没有待抽/待开的次数：完全不碰抽奖接口。
-  // 只有缓存的显示卡片太旧（>30 分钟，比如跨了周一重置）才刷新一次状态（单次 GET）。
+  // 没有新消费或待办时，只有显示卡片超过 30 分钟才刷新状态（单次 GET）。
   if (!spentGrew && !hasPending) {
     const winAt = Number(entry.winAt) || 0
     if (entry.window && now - winAt < 30 * 60 * 1000) return entry.window
-    const win = await readLotteryWindow(panelBase, token, ua)
+    let status
+    try { status = await panelRequest(panelBase, "/lottery", { token, ua, signal }) } catch {}
+    const win = status && panelSucceeded(status) && status.data?.enabled !== false ? lotteryWindow(status.data) : null
     if (win) {
+      entry.tickets = Number(status.data?.available_tickets) || 0
+      entry.boxes = Number(status.data?.available_blind_boxes) || 0
+      if (entry.tickets > 0 || entry.boxes > 0) entry.at = now
       entry.window = win
       entry.winAt = now
       gate[key] = entry
-      await writeLotteryGate({ ...gate })
+      await writeLotteryGate(store)
     }
     return win ?? entry.window ?? null
   }
@@ -1229,26 +1276,37 @@ async function tickLottery(input, auth, panelBase, ua, spent) {
   const gap = hasPending ? PENDING_MIN_GAP_MS : LOTTERY_MIN_GAP_MS
   if (now - lastAt < gap) return entry.window ?? null
 
+  // 动作前保存占位，宿主重载后也不会立即再发一次动作。
+  entry.at = now
+  gate[key] = entry
+  await writeLotteryGate(store)
   let step
   try {
-    step = await stepLottery(panelBase, token, ua)
+    step = await stepLottery(panelBase, token, ua, signal)
   } catch {
-    entry.at = now
-    gate[key] = entry
-    await writeLotteryGate({ ...gate })
     return entry.window ?? null
   }
   // 会话过期：拿 refresh_token 换新令牌后重试一次。
-  if (step.errors?.some((e) => /401|未登录|unauthor/i.test(String(e)))) {
-    const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua)
+  if (step.status === 401 && !step.action && !signal.aborted) {
+    const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
     if (renewed && !renewed.dead) {
       await persistPanelSession(input, auth, renewed)
+      token = renewed.accessToken
       try {
-        step = await stepLottery(panelBase, renewed.accessToken, ua)
+        step = await stepLottery(panelBase, token, ua, signal)
       } catch {
         // 重试也失败：本轮作罢
       }
     }
+  }
+
+  // 未知状态不能当作零剩余；动作失败时保留刚读到的待办，不确认消费已处理完。
+  if (!step.statusKnown) return entry.window ?? null
+  if (step.errors.length) {
+    entry.tickets = Number(step.ticketsLeft) || 0
+    entry.boxes = Number(step.boxesLeft) || 0
+    await writeLotteryGate(store)
+    return entry.window ?? null
   }
 
   const acted = step.action === "box" || step.action === "draw"
@@ -1274,7 +1332,7 @@ async function tickLottery(input, auth, panelBase, ua, spent) {
   if (msg) {
     win = { name: "转盘抽奖", display: msg, aside: true }
   } else if (leftTickets > 0 || leftBoxes > 0) {
-    win = await readLotteryWindow(panelBase, token, ua)
+    win = lotteryWindow({ available_tickets: leftTickets, available_blind_boxes: leftBoxes })
   } else {
     win = entry.window ?? null
   }
@@ -1283,55 +1341,50 @@ async function tickLottery(input, auth, panelBase, ua, spent) {
     entry.winAt = now
   }
   gate[key] = entry
-  await writeLotteryGate({ ...gate })
+  await writeLotteryGate(store)
   return win ?? null
 }
 
-function lotteryGatePath() {
-  if (!magpieDir) return null
-  return joinPath(magpieDir, LOTTERY_GATE_FILE)
-}
-
-// 缓存绑定到它来自的路径：换目录（不同 magpie 实例/测试）时重新读，避免串味。
-let lotteryGateCachePath = null
-
 // 清掉内存缓存，强制下次从磁盘重读（测试用；运行期不需要）。
 function resetLotteryGateCache() {
-  lotteryGateCache = null
-  lotteryGateCachePath = null
+  lotteryStores.clear()
 }
 
-async function readLotteryGate() {
-  const path = lotteryGatePath()
-  if (lotteryGateCache && lotteryGateCachePath === path) return lotteryGateCache
-  if (!path) {
-    lotteryGateCachePath = path
-    return (lotteryGateCache = {})
+function readLotteryGate(directory) {
+  const path = directory ? joinPath(directory, LOTTERY_GATE_FILE) : null
+  if (!lotteryStores.has(path)) {
+    const loading = (async () => {
+      let entries = {}
+      if (path) {
+        try {
+          const data = JSON.parse(await readFile(path, "utf8"))
+          if (data && typeof data === "object" && !Array.isArray(data)) entries = data
+        } catch {}
+      }
+      return { path, entries, accounts: new Map(), writing: Promise.resolve() }
+    })()
+    // 共享进行中的首次读取，多个账号必须拿到同一个 entries 对象。
+    lotteryStores.set(path, loading)
   }
-  try {
-    const data = JSON.parse(await readFile(path, "utf8"))
-    lotteryGateCache = data && typeof data === "object" ? data : {}
-  } catch {
-    lotteryGateCache = {}
-  }
-  lotteryGateCachePath = path
-  return lotteryGateCache
+  return lotteryStores.get(path)
 }
 
-async function writeLotteryGate(data) {
-  lotteryGateCache = data
-  const path = lotteryGatePath()
-  lotteryGateCachePath = path
+async function writeLotteryGate(store) {
+  const path = store.path
   if (!path) return
-  // 串行化写盘，避免并发 usage 调用交错写坏文件。
-  lotteryGateWriting = (lotteryGateWriting ?? Promise.resolve()).then(async () => {
+  const text = JSON.stringify(store.entries)
+  store.writing = store.writing.then(async () => {
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
     try {
-      await writeFile(path, JSON.stringify(data))
+      await writeFile(temporary, text, { mode: 0o600 })
+      await rename(temporary, path)
     } catch {
-      // 写盘失败：下次再试，不影响本次结果
+      // 保留原文件和内存状态，写盘失败不影响额度展示。
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {})
     }
   })
-  await lotteryGateWriting
+  await store.writing
 }
 
 // 三种登录方式下凭据存放的位置不一样，这里统一读出来：
@@ -1616,13 +1669,14 @@ export const XingchiPlugin = async (input, options) => {
             windows.push({ name: "今日消费", display: bits.join(" · "), aside: true })
           }
 
-          windows.push(...await readPanelUsageWindows(input, auth, panelBase, ua))
+          // 面板读取、续期、抽奖共用 3 秒，不能拖过宿主的用量查询上限。
+          const panelSignal = AbortSignal.timeout(3000)
+          const panel = await readPanelUsageWindows(input, auth, panelBase, ua, panelSignal)
+          windows.push(...panel.windows)
 
-          // 转盘抽奖：只在账号累计消费比上次多（有新额度被消耗、可能产生新机会）
-          // 时才去抽一次；没消费就完全不碰抽奖接口。2 小时最小间隔兜底，
-          // 失败绝不影响额度展示。
+          // 新消费或已知待办驱动单次抽奖；失败保留已经读到的额度。
           try {
-            const lotWin = await tickLottery(input, auth, panelBase, ua, spent)
+            const lotWin = await tickLottery(input, panel.auth, panelBase, ua, spent, panelSignal)
             if (lotWin) windows.push(lotWin)
           } catch {
             // 忽略
