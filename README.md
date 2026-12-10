@@ -145,6 +145,37 @@ magpie quota        # 额度窗口上会多一个「每日签到」条目
 并把它写回账号，所以正常情况下不会中途掉线。浏览器登录的账号还挂了 magpie 的
 `auth.refresh` 钩子：令牌快过期时 magpie 会主动续期并写回。
 
+### 转盘抽奖 + 开盲盒
+
+星驰面板还有转盘抽奖和开盲盒：每消耗 500 额度得 1 次抽奖机会，每周一 0 点
+（北京时间）清零，不抽就浪费；转盘每次 5% 概率给「盲盒次数+1」。
+
+插件**按消耗驱动、且不连抽**：
+
+- 只有账号累计消费比上次多（有新额度被消耗、可能产生新机会）时才去查一次并抽一次；
+  没消费就完全不碰抽奖接口，不会像脚本一样定时盯着面板。
+- 每次最多做一个动作（开一个盒 / 抽一次），**因新消费触发**时两次之间至少间隔
+  **2 小时**，跟真人手动点的节奏一致——同一秒连抽几次，面板「最近战绩」一眼就能看出是脚本。
+- 已经确认存在的剩余票/盒是待办，用 **3 分钟**短间隔尽快清空，避免拖到周一清零前抽不完。
+- 面板「约 2 分钟后计入」：消费后立刻查可能还没发新票，没抽到时最多再确认一轮，
+  之后才把消费记下不再追（多半是订阅计费不计入抽奖）。
+- 状态落在 `xingchi-lottery-gate.json`，进程重启也不会同一秒连抽；多账号各记各的。
+
+账号用量卡片显示「可抽 N 次 · 待开盲盒 M 个」，抽完显示「本周已抽完（共 N 次）」。
+
+面板接口：
+
+| 接口 | 返回 |
+| --- | --- |
+| `GET /api/v1/lottery` | `{ enabled, available_tickets, available_blind_boxes, daily_limit, draws_today, reset_at, prizes, recent_draws }` |
+| `POST /api/v1/lottery/draw` | `{ prize_kind, prize_amount, available_tickets, available_blind_boxes, … }` |
+| `GET /api/v1/lottery/blind-box` | `{ enabled, available, prizes, wheel_chance, reset_at }` |
+| `POST /api/v1/lottery/blind-box/open` | `{ prize_kind, prize_amount, available }` |
+
+奖品种类 `prize_kind`：`balance`（余额）、`dedicated`（专属额度）、`blind_box`
+（盲盒次数+1）。错误码：`LOTTERY_NO_TICKET` / `LOTTERY_DAILY_LIMIT` /
+`LOTTERY_BUSY`（自动退避重试）/ `BLIND_BOX_NO_CHANCE`。抽奖失败不影响额度展示。
+
 ## 选 UA
 
 网关按 UA 第一段放行客户端，UA 就是「用哪个客户端身份访问网关」：
