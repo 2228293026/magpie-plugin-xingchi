@@ -1,6 +1,20 @@
 import { parseTurnFeedback } from "./turn-limits.mjs"
+import { recoveryFailure } from "./recovery.mjs"
 
 const MAX_PREFIX_BYTES = 64 * 1024
+
+// 仅恢复模式忽略明确的空壳。任何工具调用、非空内容或未知事件都立即停止预读。
+function emptyPrelude(type, payload) {
+  if (type === "response.output_item.added") {
+    const item = payload?.item
+    return item?.type === "message" && Array.isArray(item.content) && item.content.length === 0
+  }
+  if (["response.content_part.added", "response.reasoning_summary_part.added", "response.reasoning_part.added"].includes(type)) {
+    const part = payload?.part
+    return ["output_text", "summary_text", "reasoning_text"].includes(part?.type) && part.text === ""
+  }
+  return false
+}
 
 class StreamLimits {
   decoder = new TextDecoder()
@@ -10,6 +24,11 @@ class StreamLimits {
   limit
   feedback
   errorCode
+  failure
+
+  constructor(recovery = false) {
+    this.recovery = recovery
+  }
 
   push(chunk, final = false) {
     this.text += this.decoder.decode(chunk, { stream: !final })
@@ -25,9 +44,11 @@ class StreamLimits {
       let payload
       try { payload = JSON.parse(data) } catch { continue }
       const type = payload?.type ?? event
-      if (type === "response.failed" || type === "error") {
+      const failure = this.recovery ? recoveryFailure(payload, type) : undefined
+      if (type === "response.failed" || type === "error" || failure) {
         const error = payload?.response?.error ?? payload?.error ?? payload
         if (typeof error?.code === "string") this.errorCode = error.code
+        if (failure) this.failure = failure
         const feedback = parseTurnFeedback(payload)
         if (feedback !== undefined) {
           this.feedback = feedback
@@ -36,22 +57,27 @@ class StreamLimits {
         this.ended = true
       } else if (type === "response.completed" || type === "response.incomplete") {
         this.ended = true
-      } else if (type && type !== "response.created" && type !== "response.in_progress" && type !== "ping") {
+        this.failure = undefined
+      } else if (type && type !== "response.created" && type !== "response.in_progress" && type !== "ping" &&
+          !(this.recovery && emptyPrelude(type, payload))) {
         this.started = true
       }
       if (payload?.response?.output?.length) this.started = true
+      if (this.recovery && (payload?.output?.length || payload?.output_text?.length || payload?.choices?.length)) {
+        this.started = true
+      }
     }
     if (this.text.length > MAX_PREFIX_BYTES) this.text = ""
   }
 }
 
 // Only the short stream prelude is held. Once output is available, every byte is forwarded in order.
-export async function inspectStreamTurnLimit(response, onLimit, { peek = true, startupTimeoutMs = 1000 } = {}) {
+export async function inspectStreamTurnLimit(response, onLimit, { peek = true, startupTimeoutMs = 1000, recovery = false } = {}) {
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
     return { response }
   }
   const reader = response.body.getReader()
-  const scanner = new StreamLimits()
+  const scanner = new StreamLimits(recovery)
   const prefix = []
   let pending
   let finished = false
@@ -101,6 +127,8 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   const limit = peek && !scanner.started ? scanner.limit : undefined
   const feedback = peek && !scanner.started ? scanner.feedback : undefined
   const errorCode = peek && !scanner.started ? scanner.errorCode : undefined
+  // 只暴露尚未输出任何内容的开头错误；晚到的错误照常转发，不重放工具。
+  const failure = peek && !scanner.started && scanner.ended ? scanner.failure : undefined
   if (feedback !== undefined) observed = JSON.stringify(feedback) // The caller records this before deciding whether to retry.
   else await remember()
   let index = 0
@@ -145,5 +173,5 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   })
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
   for (const name of ["url", "redirected", "type"]) Object.defineProperty(wrapped, name, { value: response[name] })
-  return { response: wrapped, limit, feedback, errorCode }
+  return { response: wrapped, limit, feedback, errorCode, ...(recovery ? { failure } : {}) }
 }
