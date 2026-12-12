@@ -24,13 +24,13 @@
 //    JWT 鉴权（不是 API key）。面板登录本身被 Cloudflare Turnstile 守着，
 //    无法程序化登录，只能由用户从浏览器里复制令牌过来（见下面的「网页令牌」）。
 
-import { readFile, writeFile, rename, rm } from "node:fs/promises"
-import { randomUUID } from "node:crypto"
+import { readFile, writeFile, rename, rm, mkdir } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { openBrowserSession } from "./browser.mjs"
+import { openBrowserSession, browserUnavailableMessage } from "./browser.mjs"
 import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
@@ -491,8 +491,8 @@ async function collectGroupKeys(panelBase, token, ua, primaryKey, provision = fa
   return { groups, groupKeys, keyGroups }
 }
 
-function ensureGroupKeys(panelBase, token, ua, primaryKey) {
-  return withPanelKeyWrite(panelBase, () => collectGroupKeys(panelBase, token, ua, primaryKey, true))
+function ensureGroupKeys(panelBase, token, ua, primaryKey, provision = false) {
+  return withPanelKeyWrite(panelBase, () => collectGroupKeys(panelBase, token, ua, primaryKey, provision))
 }
 
 // 某个 key 能用的模型
@@ -575,13 +575,13 @@ function stripModelMark(text, raw) {
   }
 }
 
-// 从面板会话里挑一把可用的 API key。
+// 先复用面板已有且已绑定分组的 API key。只有 autoProvisionKeys 显式开启时，
+// 才会改绑插件旧 key 或新建一把带 group_id 的 key。
 //
-// 三步：
 //   1. 已有绑好分组的 key —— 直接用；
 //   2. 只有没绑分组的（多半是之前建的）—— 给它补上分组再���
 //   3. 一把都没有 —— 新建一把，并且必须带上 group_id。
-function resolvePanelApiKey(panelBase, token, ua) {
+function resolvePanelApiKey(panelBase, token, ua, provision = false) {
   return withPanelKeyWrite(panelBase, async () => {
     const list = await listPanelKeys(panelBase, token, ua)
     if (!list) return ""
@@ -589,6 +589,9 @@ function resolvePanelApiKey(panelBase, token, ua) {
     const active = list.filter(isActiveKey)
     const usable = active.find((item) => Number(item.group_id) > 0 && typeof item.key === "string" && item.key)
     if (usable) return usable.key
+
+    // Without explicit provisioning consent, only reuse keys the user already assigned.
+    if (!provision) return ""
 
     const groupId = await resolveGroupId(panelBase, token, ua)
     if (!groupId || active.some((item) => Number(item.group_id) === groupId)) return ""
@@ -857,25 +860,92 @@ async function probeToolSupport(baseUrl, key, model, ua) {
 // 探测结果按 (网关, key, 模型) 缓存，TTL 6 小时：账号池不会几分钟一变，
 // 没必要每次登录都重打一轮探测。
 const PROBE_TTL_MS = 6 * 60 * 60 * 1000
-const probeCache = new Map()
+const PROBE_CACHE_FILE = "xingchi-tool-probes.json"
+const probeCacheStores = new Map()
+const probeInFlight = new Map()
 
 function cacheKey(baseUrl, key, model) {
-  return `${baseUrl}\n${key}\n${model}`
+  return createHash("sha256").update(JSON.stringify([baseUrl, key, model])).digest("hex")
 }
 
-function cachedProbe(baseUrl, key, model) {
-  const hit = probeCache.get(cacheKey(baseUrl, key, model))
+async function probeCacheStore() {
+  const path = magpieDir ? joinPath(magpieDir, PROBE_CACHE_FILE) : null
+  if (!probeCacheStores.has(path)) {
+    const loading = (async () => {
+      const store = { path, entries: {}, writing: Promise.resolve() }
+      if (path) {
+        try {
+          const text = await readFile(path, "utf8")
+          const data = text.length <= 1024 * 1024 ? JSON.parse(text) : null
+          if (data?.version === 1 && data.entries && typeof data.entries === "object" && !Array.isArray(data.entries)) {
+            const now = Date.now()
+            store.entries = Object.fromEntries(Object.entries(data.entries).filter(([scope, entry]) =>
+              /^[a-f0-9]{64}$/.test(scope) && typeof entry?.value === "boolean" &&
+              Number.isSafeInteger(entry.at) && entry.at <= now && now - entry.at < PROBE_TTL_MS))
+          }
+        } catch {}
+      }
+      return store
+    })()
+    probeCacheStores.set(path, loading)
+  }
+  return probeCacheStores.get(path)
+}
+
+function resetProbeCache() {
+  probeCacheStores.clear()
+}
+
+async function cachedProbe(baseUrl, key, model) {
+  const store = await probeCacheStore()
+  const hit = store.entries[cacheKey(baseUrl, key, model)]
   if (!hit) return undefined
-  if (Date.now() - hit.at > PROBE_TTL_MS) {
-    probeCache.delete(cacheKey(baseUrl, key, model))
+  if (typeof hit.value !== "boolean" || !Number.isFinite(hit.at) || Date.now() - hit.at > PROBE_TTL_MS) {
+    delete store.entries[cacheKey(baseUrl, key, model)]
     return undefined
   }
   return hit.value
 }
 
-function rememberProbe(baseUrl, key, model, value) {
+async function rememberProbe(baseUrl, key, model, value) {
   if (value === null) return
-  probeCache.set(cacheKey(baseUrl, key, model), { at: Date.now(), value })
+  const store = await probeCacheStore()
+  store.entries[cacheKey(baseUrl, key, model)] = { at: Date.now(), value }
+  const now = Date.now()
+  for (const [scope, entry] of Object.entries(store.entries)) {
+    if (!/^[a-f0-9]{64}$/.test(scope) || typeof entry?.value !== "boolean" ||
+        !Number.isSafeInteger(entry.at) || entry.at > now || now - entry.at >= PROBE_TTL_MS) delete store.entries[scope]
+  }
+  if (!store.path) return
+  store.writing = store.writing.then(async () => {
+    const temporary = `${store.path}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await mkdir(dirname(store.path), { recursive: true })
+      await writeFile(temporary, JSON.stringify({ version: 1, entries: store.entries }), { mode: 0o600 })
+      await rename(temporary, store.path)
+    } catch {
+      // A failed cache write must not change the current model result.
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {})
+    }
+  })
+  await store.writing
+}
+
+async function toolSupportWithCache(baseUrl, key, model, ua) {
+  const cached = await cachedProbe(baseUrl, key, model)
+  if (cached !== undefined) return cached
+  const scope = cacheKey(baseUrl, key, model)
+  if (probeInFlight.has(scope)) return probeInFlight.get(scope)
+  const pending = (async () => {
+    const value = await probeToolSupport(baseUrl, key, model, ua)
+    if (value !== null) await rememberProbe(baseUrl, key, model, value)
+    return value
+  })()
+  probeInFlight.set(scope, pending)
+  try { return await pending } finally {
+    if (probeInFlight.get(scope) === pending) probeInFlight.delete(scope)
+  }
 }
 
 // 一次最多 limit 个并发。
@@ -924,7 +994,7 @@ async function persistPanelSession(input, auth, renewed) {
 }
 
 // 浏览器登录：起一个浏览器窗口，用户正常登录，插件用 CDP 取回面板令牌。
-async function browserAuthorize({ panelBase, userAgent }) {
+async function browserAuthorize({ panelBase, userAgent, autoProvisionKeys }) {
   const session = await openBrowserSession(PANEL_LOGIN, {
     targetPrefix: `${PANEL_SITE}/`,
   })
@@ -941,14 +1011,16 @@ async function browserAuthorize({ panelBase, userAgent }) {
           return { type: "failed", error: "登录超时了，请重新发起登录" }
         }
         const ua = pickUserAgent(null, userAgent)
-        const key = await resolvePanelApiKey(panelBase, found.accessToken, ua)
+        const key = await resolvePanelApiKey(panelBase, found.accessToken, ua, autoProvisionKeys)
         if (!key) {
           return {
             type: "failed",
-            error: "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key",
+            error: autoProvisionKeys
+              ? "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key"
+              : "没有找到已绑定分组的 API key。请先在星驰面板创建并分配 API key，再重新登录；如需插件自动创建/分配 key，请显式启用 autoProvisionKeys（可能会修改面板账号）。",
           }
         }
-        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, found.accessToken, ua, key)
+        const { groupKeys, keyGroups } = await ensureGroupKeys(panelBase, found.accessToken, ua, key, autoProvisionKeys)
         return {
           type: "success",
           access: key,
@@ -1460,6 +1532,7 @@ export const _internal = {
   stripModelMark,
   listGroups,
   ensureGroupKeys,
+  resetProbeCache,
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
@@ -1475,6 +1548,8 @@ export const XingchiPlugin = async (input, options) => {
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
   const upstreamRecovery = options?.upstreamRecovery === true
+  const autoProvisionKeys = options?.autoProvisionKeys === true
+  const probeToolCapabilities = options?.probeToolCapabilities === true
   const turnLimits = createTurnLimitCache(magpieDir)
   const groupRoutes = new Map()
 
@@ -1497,7 +1572,7 @@ export const XingchiPlugin = async (input, options) => {
           // 插件用 CDP 把面板的会话令牌取回来。
           type: "oauth",
           label: "Xingchi 浏览器登录（可自动签到）",
-          authorize: () => browserAuthorize({ panelBase, userAgent }),
+          authorize: () => browserAuthorize({ panelBase, userAgent, autoProvisionKeys }),
         },
         {
           type: "api",
@@ -1508,7 +1583,7 @@ export const XingchiPlugin = async (input, options) => {
           // 网页令牌方式：签到需要面板的 JWT，API key 干不了这事。
           // 面板登录被 Turnstile 守着，只能让用户从浏览器里复制令牌。
           type: "api",
-          label: "Xingchi 网页令牌（可自动签到）",
+          label: "Xingchi 网页令牌（服务器/Docker 可用，无需浏览器，可自动签到）",
           prompts: [
             {
               type: "password",
@@ -1557,11 +1632,13 @@ export const XingchiPlugin = async (input, options) => {
 
             let key = explicitKey
             if (!key) {
-              key = await resolvePanelApiKey(panelBase, accessToken, ua)
+              key = await resolvePanelApiKey(panelBase, accessToken, ua, autoProvisionKeys)
               if (!key) {
                 return {
                   type: "failed",
-                  error: "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key",
+                  error: autoProvisionKeys
+                    ? "未能确认可用的 API key，请重试登录或使用面板中已绑定分组的 key"
+                    : "没有找到已绑定分组的 API key。请先在星驰面板创建并分配 API key，再重试网页令牌登录；如需插件自动创建/分配 key，请显式启用 autoProvisionKeys（可能会修改面板账号）。",
                 }
               }
             }
@@ -1575,6 +1652,7 @@ export const XingchiPlugin = async (input, options) => {
                 accessToken,
                 ua,
                 key,
+                autoProvisionKeys,
               )
               groupKeys = gk
               primaryGroup = keyGroups[key] ?? 0
@@ -1771,14 +1849,14 @@ export const XingchiPlugin = async (input, options) => {
           return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
         }
         // 签到后顺手清掉本周已积累的抽奖票和盲盒；失败不影响签到本身。
-        const lottery = await drainLottery(panelBase, token, ua).catch(() => null)
-        const finish = (result) => {
+        const finish = async (result) => {
+          const lottery = await drainLottery(panelBase, token, ua).catch(() => null)
           if (lottery?.message) result.message = `${result.message} · ${lottery.message}`
           return result
         }
         if (status.claimed_today === true) {
           const total = typeof status.total_count === "number" ? status.total_count : undefined
-          return finish({
+          return await finish({
             outcome: "done",
             streak: total,
             ...(next ? { until: next } : {}),
@@ -1794,10 +1872,10 @@ export const XingchiPlugin = async (input, options) => {
           return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
         }
 
-        if (claim.ok) {
+        if (panelSucceeded(claim)) {
           const amount = claim.data?.amount ?? status.amount
           const total = claim.data?.status?.total_count ?? status.total_count
-          return finish({
+          return await finish({
             outcome: "claimed",
             credit: typeof amount === "number" ? amount : undefined,
             streak: typeof total === "number" ? total : undefined,
@@ -1806,7 +1884,7 @@ export const XingchiPlugin = async (input, options) => {
           })
         }
         if (claim.reason === "CHECKIN_ALREADY_CLAIMED") {
-          return finish({
+          return await finish({
             outcome: "done",
             ...(next ? { until: next } : {}),
             message: "今天已经签过到了",
@@ -2051,7 +2129,7 @@ export const XingchiPlugin = async (input, options) => {
         // 模型 ID 保持上游原名，分组路由单独记在账号元数据里。
         if (token) {
           try {
-            const { groups, groupKeys, keyGroups } = await collectGroupKeys(panelBase, token, ua, key)
+              const { groups, groupKeys, keyGroups } = await collectGroupKeys(panelBase, token, ua, key)
             if (Object.keys(groupKeys).length) {
               const savedPrimary = Number(auth?.metadata?.primaryGroup ?? 0)
               const primary = savedPrimary && (!groupKeys[savedPrimary] || groupKeys[savedPrimary] === key)
@@ -2112,7 +2190,9 @@ export const XingchiPlugin = async (input, options) => {
                     { apiId: entryId, name, rate: g.rate, reasoning: spec !== undefined },
                   )
                   out[entryId] = entry
-                  toolProbes.push({ id, key: gkey, entry })
+                  if (probeToolCapabilities && g.source !== "dedicated" && Number(g.rate) <= 1) {
+                    toolProbes.push({ id, key: gkey, entry })
+                  }
                   if (!modelGroup.has(id)) modelGroup.set(id, g.id)
                 }
               }
@@ -2126,13 +2206,8 @@ export const XingchiPlugin = async (input, options) => {
 
               // 各分组可能连接不同上游，同名模型也必须用各自的 key 探测。
               await mapWithLimit(toolProbes, 4, async ({ id, key: pkey, entry }) => {
-                const cached = cachedProbe(baseUrl, pkey, id)
-                const value =
-                  cached !== undefined
-                    ? cached
-                    : await probeToolSupport(baseUrl, pkey, id, ua)
+                const value = await toolSupportWithCache(baseUrl, pkey, id, ua)
                 if (value === null) return
-                if (cached === undefined) rememberProbe(baseUrl, pkey, id, value)
                 setToolSupport(entry, value)
               })
 
@@ -2194,15 +2269,12 @@ export const XingchiPlugin = async (input, options) => {
 
         // 逐个实测工具调用能力（缓存 6 小时）。探测失败就保持原值。
         // 探测是真请求，一次最多几个并发，别把网关打出限流。
-        await mapWithLimit(ids, 4, async (id) => {
-          const cached = cachedProbe(baseUrl, key, id)
-          if (cached !== undefined) {
-            setToolSupport(out[id], cached)
-            return
-          }
-          const probed = await probeToolSupport(baseUrl, key, id, ua)
+        if (probeToolCapabilities) await mapWithLimit(ids, 4, async (id) => {
+          const groupId = cache?.models?.[id] ?? cache?.primary
+          const group = groupId ? cache?.groups?.[String(groupId)] : null
+          if (group && (group.source === "dedicated" || Number(group.rate) > 1)) return
+          const probed = await toolSupportWithCache(baseUrl, key, id, ua)
           if (probed === null) return
-          rememberProbe(baseUrl, key, id, probed)
           setToolSupport(out[id], probed)
         })
 

@@ -551,7 +551,7 @@ test("tickLottery：已确认有剩余票时用 3 分钟短间隔清空，不卡
   }
 })
 
-test("checkin 不再抽奖（抽奖改由 usage 钩子驱动）", async () => {
+test("签到成功后清理抽奖待办；无票时不发送动作", async () => {
   const original = globalThis.fetch
   try {
     const paths = []
@@ -563,6 +563,7 @@ test("checkin 不再抽奖（抽奖改由 usage 钩子驱动）", async () => {
       if (path === "/user/checkin" && method === "POST") {
         return Response.json({ code: 0, data: { amount: 300, status: { total_count: 4 } } })
       }
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 0, available_blind_boxes: 0 } })
       return Response.json({ code: 1, message: "unexpected " + path }, { status: 400 })
     })
     const plugin = await XingchiPlugin({ client: {} }, {})
@@ -570,7 +571,8 @@ test("checkin 不再抽奖（抽奖改由 usage 钩子驱动）", async () => {
     const res = await plugin.auth.checkin(async () => auth)
     expect(res.outcome).toBe("claimed")
     expect(res.message).not.toContain("转盘")
-    expect(paths.some((p) => p.includes("/lottery"))).toBe(false)
+    expect(paths).toContain("GET /lottery")
+    expect(paths.some((p) => p.includes("/lottery/draw") || p.includes("/blind-box/open"))).toBe(false)
   } finally {
     globalThis.fetch = original
   }
@@ -630,7 +632,7 @@ test("resolvePanelApiKey 优先挑现有 key，没有就新建", async () => {
       }
       return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
     }
-    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")).toBe("sk-new")
+    expect(await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)).toBe("sk-new")
   } finally {
     globalThis.fetch = original
   }
@@ -964,7 +966,7 @@ test("新建 key 必须带分组：没分组的 key 要先补上", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")
+    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)
     expect(key).toBe("sk-fixed")
     // 是 PUT 补分组，不是新建
     expect(calls.some((c) => c.startsWith("PUT") && c.includes("/keys/47165"))).toBe(true)
@@ -995,7 +997,7 @@ test("新建 key 时带上 group_id", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1")
+    const key = await resolvePanelApiKey("https://api.xingchiapi.com", "tok", "omp/1", true)
     expect(key).toBe("sk-new")
     expect(body.group_id).toBe(7)
   } finally {
@@ -1376,7 +1378,7 @@ test("每个分组配一把 key：现成的优先，没有就建", async () => {
       }
       return new Response("{}", { status: 200 })
     }
-    const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1")
+    const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1", "sk-old", true)
     expect(groups.length).toBe(2)
     expect(groupKeys["3"]).toBe("sk-old")
     expect(groupKeys["4"]).toBe("sk-new-4")
@@ -1479,7 +1481,7 @@ test("面板 API Key 并发显式登录每组只创建一把", async () => {
       }
       return Response.json({ code: 0, data: { items } })
     }
-    const plugin = await XingchiPlugin({}, {})
+    const plugin = await XingchiPlugin({}, { autoProvisionKeys: true })
     const method = plugin.auth.methods.find((m) => m.label.startsWith("Xingchi 网页令牌"))
     const results = await Promise.all(["fixture-token-one", "fixture-token-two"].map(
       (accessToken) => method.authorize({ accessToken }),
@@ -1553,7 +1555,7 @@ for (const panelSession of [false, true]) {
         }
         return Response.json({})
       }
-      const plugin = await XingchiPlugin({ client: { auth: { set: async ({ body }) => { savedAuth = body } } } }, {})
+      const plugin = await XingchiPlugin({ client: { auth: { set: async ({ body }) => { savedAuth = body } } } }, { probeToolCapabilities: true })
       const auth = { type: "api", key }
       if (panelSession) auth.metadata = { accessToken: "jwt", primaryGroup: 3, groupKeys: { 6: key } }
       const models = await plugin.provider.models({ models: {} }, { auth })
@@ -1718,7 +1720,7 @@ test("单 key 的工具能力与宿主字段同步，缓存结果也保持一致
       }
       throw new Error(`Unexpected URL: ${url}`)
     }
-    const plugin = await XingchiPlugin({ client: {} }, {})
+    const plugin = await XingchiPlugin({ client: {} }, { probeToolCapabilities: true })
     const auth = { type: "api", key: "sk-test-capability-sync" }
     for (let i = 0; i < 2; i++) {
       const models = await plugin.provider.models({ models: {} }, { auth })
@@ -1747,7 +1749,7 @@ test("工具探测限流时保留能力并允许下次重试", async () => {
       }
       throw new Error(`Unexpected URL: ${url}`)
     }
-    const plugin = await XingchiPlugin({ client: {} }, {})
+    const plugin = await XingchiPlugin({ client: {} }, { probeToolCapabilities: true })
     const auth = { type: "api", key: "sk-test-capability-retry" }
     const first = await plugin.provider.models({ models: {} }, { auth })
     expect(first["test-tool-probe-retry"].tool_call).toBe(true)
@@ -1794,7 +1796,7 @@ test("同名模型选择主分组，工具能力只探测所选分组并缓存",
       }
       throw new Error(`Unexpected URL: ${url}`)
     }
-    const plugin = await XingchiPlugin({ client: { auth: { set: async () => {} } } }, {})
+    const plugin = await XingchiPlugin({ client: { auth: { set: async () => {} } } }, { probeToolCapabilities: true })
     const auth = {
       type: "api",
       key: "sk-test-group-tools-31",

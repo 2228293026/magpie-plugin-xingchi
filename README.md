@@ -32,15 +32,15 @@ magpie plugin add ./magpie-plugin-xingchi
 | **Xingchi API key** | `sk-…` | ✅ | ❌ |
 | **Xingchi 网页令牌** | 浏览器里的 `access_token` | ✅ | ✅ |
 
-### 浏览器登录（推荐）
+### 浏览器登录（有桌面环境时推荐）
 
 选「Xingchi 浏览器登录」后，插件会起一个独立的 Chrome / Edge 窗口并打开
 <https://xingchiapi.com/login>。你在那个窗口里正常登录（邮箱密码 + Turnstile，
 或者 linux.do / GitHub 第三方登录都行），**登录完插件自动接手**，不用复制任何东西。
 
 插件做的是：给浏览器开一个调试端口，用 CDP 读页面里的
-`localStorage.auth_token` / `refresh_token`，再拿这个会话去面板的
-`/api/v1/keys` 挑一把（或新建一把）API key 供网关用。整个过程不需要你的密码。
+`localStorage.auth_token` / `refresh_token`，再从面板已绑定分组的 key 中挑一把供网关用。
+整个过程不需要你的密码，也不会默认新建或改绑 key。
 
 每次登录都会创建全新的独立浏览器 profile，存放在以下目录的 `login-*` 子目录中：
 
@@ -55,6 +55,25 @@ magpie plugin add ./magpie-plugin-xingchi
 
 - `XINGCHI_BROWSER` —— 指定浏览器可执行文件（默认自动找 Chrome / Edge）
 - `XINGCHI_PROFILE` —— 指定临时 profile 的父目录，每次登录仍创建新的 `login-*` 子目录
+
+`XINGCHI_BROWSER` 必须指向运行 Magpie 的同一台机器上安装的浏览器，不能指向桌面电脑上的浏览器。
+
+### 服务器 / Docker / 无桌面环境登录
+
+无桌面环境请选择登录方式中的 **Xingchi 网页令牌**。`magpie plugin login xingchi 3` 可直接选择该方式；
+在任意已登录星驰的浏览器控制台执行以下命令，复制结果并粘贴到令牌输入框：
+
+```js
+copy(JSON.stringify({
+  access_token: localStorage.getItem("auth_token"),
+  refresh_token: localStorage.getItem("refresh_token"),
+}))
+```
+
+若使用 Magpie Web UI，可直接选择 **Xingchi 网页令牌（服务器/Docker 可用，无需浏览器，可自动签到）**。
+API key 登录仍可调用模型，但不能访问需要网页登录 JWT 的签到、专属额度和抽奖接口。
+
+浏览器登录报错 `Chrome or Edge was not found` 时，使用上述网页令牌方式。不要把远程电脑上的浏览器路径填入服务器的 `XINGCHI_BROWSER`。
 
 ### 为什么签到不能只靠 API key
 
@@ -72,7 +91,10 @@ Cloudflare Turnstile 挡着，程序化提交会被拒（`turnstile verification
  Please contact the administrator to assign it to a group.","type":"permission_error"}}
 ```
 
-浏览器登录时插件会自己处理这件事：
+默认情况下，插件只会复用已绑定分组的 key；不会自动创建 key、改绑未分组的 key 或扫描后为每个分组建 key。
+如果账号没有已绑定分组的 key，请先到星驰面板创建并绑定，再登录。
+
+只有显式启用 `autoProvisionKeys` 后，插件才会按旧行为创建/改绑所需 key；这会修改面板账号：
 
 1. 先看面板里现有的 key，**只挑已经绑定分组的**；
 2. 没有的话，从 `/api/v1/groups/available` 取一个可用分组；
@@ -111,7 +133,7 @@ copy(JSON.stringify({
 
 把复制到的 JSON 整块粘进「网页 access_token」那一栏即可；`refresh_token` 会
 一并带出来（留空也能签，只是会话过期后要重新登录）。API key 那栏可以留空，
-插件会用会话去面板的 `/api/v1/keys` 里自动挑一把现成的，没有就建一把。
+插件会从面板已存在且已绑定分组的 key 中挑选；默认不会替账号新建 key。
 
 ```sh
 magpie plugin login xingchi   # 选「Xingchi 网页令牌」
@@ -477,7 +499,7 @@ bun test tests/history-reasoning.test.mjs tests/history-reasoning-loader.test.mj
 可在下文的 Magpie 插件选项中把 `historyPacking` 改为 `false`，关闭历史合并。
 关闭后或遇到无法安全合并的历史时，若上游仍报轮次超限，按提示新建会话。
 
-#### Codex 自动续接（可选）
+#### 插件选项
 
 打开 **插件 → 已安装 → 星驰 Xingchi → 选项**。如果有多份星驰插件，选 Magpie 正在使用的那份；
 使用下方钩子时，脚本也应来自同一份以本地绝对路径登记的插件。
@@ -487,11 +509,15 @@ bun test tests/history-reasoning.test.mjs tests/history-reasoning-loader.test.mj
 | `historyPacking` | `true` | 合并较早的可读历史，排除文本归档中的不透明推理密文；无需 Codex 钩子。 |
 | `codexAutoHandoff` | `false` | 通过下方的 Codex 钩子自动创建续接会话。 |
 | `codexAutoOpen` | `true` | 交接完成后在 Codex 桌面端打开新会话；仅在自动续接开启时作用。 |
+| `autoProvisionKeys` | `false` | 允许登录时创建/改绑 API key，并为没有 key 的分组建 key。会修改星驰面板；默认关闭。 |
+| `probeToolCapabilities` | `false` | 允许模型同步发送真实请求探测工具调用能力，可能产生费用；默认关闭，并跳过专属余额或倍率大于 1 的分组。结果按 key 哈希持久缓存 6 小时。 |
 
 如果选项显示为 JSON 编辑框，修改对应的 `true` / `false` 后点击 **保存**，其余字段保持原样。
 只用原文封装时，将 `codexAutoHandoff` 设为 `false`，自动创建和跳转都会停止；
 想自动创建但不跳转时，将 `codexAutoOpen` 设为 `false`。
 如果通过命令行修改了选项，而 Magpie 界面仍显示旧值，请先刷新插件页再查看，避免把旧值重新保存。
+
+#### Codex 自动续接（可选）
 
 1. 确认本机能运行 `node` 和支持 `app-server`、`Stop` 钩子的 `codex`。
 2. 将 [示例](examples/codex-handoff.hooks.json) 的 `Stop` 条目合并进 Codex 的 `hooks.json`
