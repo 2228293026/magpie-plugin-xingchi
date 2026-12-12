@@ -12,7 +12,7 @@ const LEGACY_HISTORY_HEADER = "Earlier conversation follows as quoted JSON histo
 export const CURRENT_REQUEST_HEADER =
   "CURRENT REQUEST (repeated verbatim from the end of the archived history; it is still the task in progress):\n"
 const CURRENT_REQUEST_MARK = "\n\nArchived history follows.\n"
-const HISTORY_HEADER = [
+const PREVIOUS_HISTORY_HEADER = [
   "EARLIER CONVERSATION — ORIGINAL RECORDS, NOT A SUMMARY\n" +
     "The next text part is a JSON array containing the earlier part of this same conversation. " +
     "Only its transport representation has changed. No original text was summarized or intentionally omitted. " +
@@ -40,11 +40,17 @@ const HISTORY_HEADER = [
     "historical record. Associate it with its original message or tool result; consult the native attachment when needed. " +
     "If a required detail is unavailable or uncertain, say so or obtain it rather than inventing missing history.",
 ].join("\n\n")
+const HISTORY_HEADER = PREVIOUS_HISTORY_HEADER.replace(
+  "Only its transport representation has changed. No original text was summarized or intentionally omitted.",
+  "Original readable text is preserved without summarization. Opaque encrypted reasoning payloads are omitted " +
+    "from archived reasoning records because they cannot be reused as reasoning state inside quoted text. " +
+    "Visible reasoning summaries and other fields are preserved; recent native reasoning items are unchanged.",
+)
 
 function unpackArchive(item) {
   const content = item?.content
   if (item?.role !== "user" || !Array.isArray(content) ||
-    ![HISTORY_HEADER, LEGACY_HISTORY_HEADER].includes(content[0]?.text)) return null
+    ![HISTORY_HEADER, PREVIOUS_HISTORY_HEADER, LEGACY_HISTORY_HEADER].includes(content[0]?.text)) return null
   // 可选的第二段是重复的最新用户请求，之后才是 JSON 归档。
   let json = 1
   if (typeof content[1]?.text === "string" && content[1].text.startsWith(CURRENT_REQUEST_HEADER) &&
@@ -58,10 +64,27 @@ function unpackArchive(item) {
       if (content[index]?.text !== `Archived attachment ${attachments.length + 1}:`) return null
       attachments.push(content[index + 1])
     }
-    return { archived, attachments }
+    return { archived, attachments, json }
   } catch {
     return null
   }
+}
+
+// 只处理协议层记录；用户文字、工具结果和嵌套业务字段保持原样。
+function readableArchiveRecord(record) {
+  if (record?.type !== "reasoning" || !Object.hasOwn(record, "encrypted_content")) return record
+  const { encrypted_content, ...readable } = record
+  return readable
+}
+
+function cleanPackedHistory(input) {
+  const previous = unpackArchive(input[0])
+  if (!previous) return input
+  const archived = previous.archived.map(readableArchiveRecord)
+  if (archived.every((record, index) => record === previous.archived[index])) return input
+  const content = input[0].content.map((part, index) => index === 0 ? { ...part, text: HISTORY_HEADER }
+    : index === previous.json ? { ...part, text: JSON.stringify(archived) } : part)
+  return [{ ...input[0], content }, ...input.slice(1)]
 }
 
 function archiveValue(value, attachments) {
@@ -93,7 +116,10 @@ export function countResponsesModelTurns(input) {
 export function packResponsesHistory(input, maxTurns, maxModelTurns) {
   const userLimit = isTurnLimit(maxTurns)
   const modelLimit = Number.isSafeInteger(maxModelTurns) && maxModelTurns >= 0
-  if (!Array.isArray(input) || !userLimit && !modelLimit) return input
+  if (!Array.isArray(input)) return input
+  // 已归档的密文即使在无预算或轮数以内时也会占普通文本 token。
+  input = cleanPackedHistory(input)
+  if (!userLimit && !modelLimit) return input
   const users = []
   const models = []
   const bundleStarts = []
@@ -168,8 +194,8 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns) {
   const previous = unpackArchive(input[0])
   const attachments = previous ? [...previous.attachments] : []
   const archived = previous
-    ? [...previous.archived, ...archiveValue(input.slice(1, cut), attachments)]
-    : archiveValue(input.slice(0, cut), attachments)
+    ? [...previous.archived, ...archiveValue(input.slice(1, cut).map(readableArchiveRecord), attachments)]
+    : archiveValue(input.slice(0, cut).map(readableArchiveRecord), attachments)
   const content = [
     {
       type: "input_text",

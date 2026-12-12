@@ -114,7 +114,7 @@ test("切点越过最新用户请求时，在归档之前原样重复该请求�
   expect([...archivedItems(withNotice), ...withNotice.slice(1)]).toEqual(notices)
 })
 
-test("模型切点保留 reasoning 和同一响应的工具调用，原始密文及全部字段完整", () => {
+test("模型切点保留原生 reasoning 与工具调用，归档仅排除旧密文", () => {
   const input = [{ role: "user", content: "Continue the original task." }]
   for (let step = 1; step <= 3; step++) {
     input.push({ type: "reasoning", id: `rs_bundle_${step}`, summary: [], encrypted_content: `opaque_${step}` })
@@ -122,13 +122,21 @@ test("模型切点保留 reasoning 和同一响应的工具调用，原始密文
     input.push({ type: "function_call_output", call_id: `call_bundle_${step}`, output: `Result ${step}` })
   }
   input.push({ role: "user", content: "Use the completed results." })
+  const before = structuredClone(input)
   const packed = packResponsesHistory(input, undefined, 3)
   const native = new Set(packed.slice(1).map(item => item.id))
   for (let step = 1; step <= 3; step++) {
     if (native.has(`fc_bundle_${step}`)) expect(native.has(`rs_bundle_${step}`)).toBe(true)
   }
   expect(countResponsesModelTurns(packed)).toBeLessThanOrEqual(3)
-  expect([...archivedItems(packed), ...packed.slice(1)]).toEqual(input)
+  const archived = archivedItems(packed)
+  expect(archived.filter(item => item.type === "reasoning").every(item => !("encrypted_content" in item))).toBe(true)
+  expect([...archived, ...packed.slice(1)]).toEqual(input.map(item => {
+    if (item.type !== "reasoning" || native.has(item.id)) return item
+    const { encrypted_content, ...readable } = item
+    return readable
+  }))
+  expect(input).toEqual(before)
 })
 
 test("零模型预算只合并已完成历史，保留最新用户请求", () => {
