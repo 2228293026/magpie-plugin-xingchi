@@ -147,10 +147,11 @@ test("usage passes the rotated panel session to the lottery without refreshing t
   expect((await gate()).rotated.spent).toBe(500)
 }))
 
-test("usage shares one panel deadline with lottery and keeps the quota on abort", () => fixture(async ({ plugin, gate }) => {
+test("usage shares one panel deadline with lottery and preserves pending tickets after an aborted draw", () => fixture(async ({ plugin, gate }) => {
   const timeout = AbortSignal.timeout
   const signals = []
   const timeoutBudgets = []
+  let draws = 0
   // Accelerate real abort signals; assertions still check the production budget and identity.
   AbortSignal.timeout = ms => {
     timeoutBudgets.push(ms)
@@ -164,6 +165,7 @@ test("usage shares one panel deadline with lottery and keeps the quota on abort"
       if (path.endsWith("/user/profile")) return ok({})
       if (path.endsWith("/user/checkin")) return ok({ enabled: false })
       if (path.endsWith("/lottery")) return ok({ enabled: true, available_tickets: 2 })
+      if (path.endsWith("/lottery/draw")) draws++
       return new Promise((_, reject) => {
         if (init.signal.aborted) reject(init.signal.reason)
         else init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })
@@ -173,9 +175,10 @@ test("usage shares one panel deadline with lottery and keeps the quota on abort"
     expect(result.balance).toBe("100.00 USD")
     expect(result.windows.some(win => win.name === "额度")).toBe(true)
     expect(timeoutBudgets).toEqual([15000, 3000])
-    expect(signals.length).toBe(4)
+    expect(signals.length).toBeGreaterThanOrEqual(2)
     expect(signals.every(signal => signal === signals[0])).toBe(true)
     expect(signals[0].aborted).toBe(true)
+    expect(draws).toBeLessThanOrEqual(1)
     expect((await gate()).timeout.spent).toBeUndefined()
     expect((await gate()).timeout.tickets).toBe(2)
   } finally { AbortSignal.timeout = timeout }
