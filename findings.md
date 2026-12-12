@@ -36,3 +36,9 @@
 - 已安装代码验证：宿主 Bun 1.4.5 动态导入实际安装路径的 `history.mjs` / `index.mjs`，6 断言通过（旧密文清理、原生尾部、输入不变与 loader 转换）。安装文件 SHA-256 与任务 worktree 完全一致。
 - 运行网关验证：经 `http://127.0.0.1:3425/v1/responses`、`xingchi/gpt-6.1-sol` 发送旧格式归档，包含随机 24000 字节的合成密文；HTTP 200 / `completed`，项目标记及 `retry_limit=7` 找回正确。输入 usage 4787（含宿主 instructions），响应 attribution 的归档 JSON 部分仅 44 token，确认发送清理已生效。这项验证覆盖旧归档清理及信息找回；完整原生工具续跑与前后用量对照仍受直连失败限制。
 - `plugins.json` 星驰条目保持 `github:2228293026/magpie-plugin-xingchi` 与 `autoUpdate: off`；凭据、插件选项、客户端窗口与压缩阈值保持不变。本机属于发行前补丁，仍显示包版本 0.5.0；之后手动重装或升级可能覆盖，等待作者合入后再更新到包含修复的版本。
+
+## 上游交付
+
+- 修复提交 `266d8eb`，分支 `fix/dtamade-archive-reasoning` 已推送到 `dtamade/magpie-plugin-xingchi`。
+- 作者 PR：[#7](https://github.com/2228293026/magpie-plugin-xingchi/pull/7)，目标 `2228293026/magpie-plugin-xingchi:main`，状态为待评审；未合并、未发布。
+- 当前任务 worktree 与原 main worktree 均保留。最终工作区与 PR 状态在交付后只读确认；临时日志与 PR 草稿清理，不删除回滚副本。

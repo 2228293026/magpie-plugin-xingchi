@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+提交记录：[#7](https://github.com/2228293026/magpie-plugin-xingchi/pull/7)（待作者评审）。
+
 ### Fixed
 
 - Responses 历史封装只排除已归档顶层 reasoning 的 `encrypted_content`，减少失去协议用途的密文文本输入；可见摘要、其他字段、用户及工具原文保持完整，近期原生推理密文与工具依赖保持不变。
