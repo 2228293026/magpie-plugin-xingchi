@@ -1159,6 +1159,28 @@ async function stepLottery(panelBase, token, ua, signal = AbortSignal.timeout(30
   return out
 }
 
+// 签到后清票：重复调用 stepLottery，把已确认存在的票和盲盒清掉。
+// 上限 20 次，和 checkin 脚本的 lottery() 保持一致；失败不抛，返回 null 不打断签到。
+async function drainLottery(panelBase, token, ua, signal = AbortSignal.timeout(8000)) {
+  let draws = 0
+  let boxes = 0
+  for (let i = 0; i < 20; i++) {
+    let step
+    try {
+      step = await stepLottery(panelBase, token, ua, signal)
+    } catch {
+      break
+    }
+    if (!step?.statusKnown || step.errors?.length) break
+    if (step.action === "box") boxes++
+    else if (step.action === "draw") draws++
+    else break
+    if ((Number(step.ticketsLeft) || 0) <= 0 && (Number(step.boxesLeft) || 0) <= 0) break
+  }
+  if (!draws && !boxes) return null
+  return { draws, boxes, message: `签到后清票：抽奖 ${draws} 次，盲盒 ${boxes} 个` }
+}
+
 // 把单步结果拼成一句中文，没有动作时返回空串。
 function lotteryMessage(r) {
   if (!r || r.enabled === false) return ""
@@ -1417,6 +1439,7 @@ export const _internal = {
   mapWithLimit,
   classifyCheckin,
   stepLottery,
+  drainLottery,
   lotteryMessage,
   tickLottery,
   readLotteryWindow,
@@ -1747,14 +1770,20 @@ export const XingchiPlugin = async (input, options) => {
         if (status.enabled === false) {
           return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
         }
+        // 签到后顺手清掉本周已积累的抽奖票和盲盒；失败不影响签到本身。
+        const lottery = await drainLottery(panelBase, token, ua).catch(() => null)
+        const finish = (result) => {
+          if (lottery?.message) result.message = `${result.message} · ${lottery.message}`
+          return result
+        }
         if (status.claimed_today === true) {
           const total = typeof status.total_count === "number" ? status.total_count : undefined
-          return {
+          return finish({
             outcome: "done",
             streak: total,
             ...(next ? { until: next } : {}),
             message: `今天已签到${total ? `，累计 ${total} 次` : ""}`,
-          }
+          })
         }
 
         // 领取
@@ -1768,20 +1797,20 @@ export const XingchiPlugin = async (input, options) => {
         if (claim.ok) {
           const amount = claim.data?.amount ?? status.amount
           const total = claim.data?.status?.total_count ?? status.total_count
-          return {
+          return finish({
             outcome: "claimed",
             credit: typeof amount === "number" ? amount : undefined,
             streak: typeof total === "number" ? total : undefined,
             ...(next ? { until: next } : {}),
             message: `签到成功，获得 ${typeof amount === "number" ? amount : 0} 额度`,
-          }
+          })
         }
         if (claim.reason === "CHECKIN_ALREADY_CLAIMED") {
-          return {
+          return finish({
             outcome: "done",
             ...(next ? { until: next } : {}),
             message: "今天已经签过到了",
-          }
+          })
         }
         return {
           outcome: "failed",
