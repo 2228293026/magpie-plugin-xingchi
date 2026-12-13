@@ -635,7 +635,7 @@ dedicated`），账号没有那笔余额时列出来也是 503，所以名字后
 ## 思考等级与「思考过程」显示
 
 模型清单列出的思考档位通常对应 Responses 请求里的 `reasoning.effort`。
-星驰的 Codex 模型目录为 `gpt-6.3-astra` 列出了 `persistent`（持续思考），但目录信息不等于该插件使用的接口可用。对本机模型所在分组的实测中，Responses 请求使用 `persistent` 返回 `response.failed / invalid_request`；同模型、同 key、同提示改用 `xhigh` 则正常完成。因此插件暂不显示 `persistent`，避免选择后请求失败。
+星驰的 Codex 模型目录为 `gpt-6.3-astra` 列出了 `persistent`（持续思考）；插件按用户要求暴露这一档并原样发送。当前本机分组的实测请求曾返回 `response.failed / invalid_request`，因此目录声明不等于此渠道已验证可用。
 `max` 和 `ultra` 在 GPT 的 Responses 请求中仍沿用原来的兼容处理，转成 `xhigh`。
 
 **思考一定会跑，但「思考过程」不一定显示得出来。** 实测（同一个问题、同一个

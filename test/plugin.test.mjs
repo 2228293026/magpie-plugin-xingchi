@@ -54,12 +54,12 @@ test("白名单内的 UA 保留，其余替换成默认客户端", () => {
   expect(pickUserAgent(null)).toBe(DEFAULT_UA)
 })
 
-test("未被 Xingchi Responses 接口接受的 persistent 不作为 GPT-6.3 Astra 档位暴露", async () => {
+test("GPT-6.3 Astra 暴露 persistent 档位", async () => {
   const plugin = await XingchiPlugin({ client: {} }, {})
   const config = {}
   await plugin.config(config)
   expect(Object.keys(config.provider.xingchi.models["gpt-6.3-astra"].variants)).toEqual([
-    "low", "medium", "high", "xhigh", "max",
+    "low", "medium", "high", "xhigh", "max", "persistent",
   ])
 })
 
