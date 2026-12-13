@@ -630,13 +630,15 @@ dedicated`），账号没有那笔余额时列出来也是 503，所以名字后
 星驰这把 Key 的模型专属 Codex 清单另报 `context_window: 500000`、`max_context_window: 872000`；
 普通 `/v1/models` 不返回该信息。插件公布的是模型目录规格，不代表星驰各渠道均已实测支持完整窗口，也不改变上游的会话轮次限制。
 
+星驰的 Codex 模型目录为 `gpt-6.3-astra` 提供 `priority` Fast 服务档。插件将其声明给 Magpie，Codex 的 Fast 开关选中后会发送 `service_tier: "priority"`；星驰标注该档会增加用量。
+
 工具能力由实测决定（见「按模型的上游通道」），不写死在清单里。
 
 ## 思考等级与「思考过程」显示
 
 模型清单列出的思考档位通常对应 Responses 请求里的 `reasoning.effort`。
 星驰的 Codex 模型目录为 `gpt-6.3-astra` 列出了 `persistent`（持续思考）；插件按用户要求暴露这一档并原样发送。当前本机分组的实测请求曾返回 `response.failed / invalid_request`，因此目录声明不等于此渠道已验证可用。
-`max` 和 `ultra` 在 GPT 的 Responses 请求中仍沿用原来的兼容处理，转成 `xhigh`。
+同一 Astra 分组的短请求对照中，`max` 原样发送返回 HTTP 200、`completed`；`ultra` 原样发送返回 HTTP 400。插件保留 `max`，并将 `ultra` 映射到已实测接受的 `max`。这证明接口接受 `max`，不单独证明它与其他档位的实际推理深度差异。
 
 **思考一定会跑，但「思考过程」不一定显示得出来。** 实测（同一个问题、同一个
 模型、`effort=high`、连发 6 次）：

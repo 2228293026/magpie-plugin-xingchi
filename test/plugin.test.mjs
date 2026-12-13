@@ -54,13 +54,54 @@ test("白名单内的 UA 保留，其余替换成默认客户端", () => {
   expect(pickUserAgent(null)).toBe(DEFAULT_UA)
 })
 
-test("GPT-6.3 Astra 暴露 persistent 档位", async () => {
+test("GPT-6.3 Astra 暴露 persistent 和 Codex Fast 服务档位", async () => {
   const plugin = await XingchiPlugin({ client: {} }, {})
   const config = {}
   await plugin.config(config)
-  expect(Object.keys(config.provider.xingchi.models["gpt-6.3-astra"].variants)).toEqual([
+  const configured = config.provider.xingchi.models["gpt-6.3-astra"]
+  expect(Object.keys(configured.variants)).toEqual([
     "low", "medium", "high", "xhigh", "max", "persistent",
   ])
+  expect(configured.serviceTiers).toEqual(["priority"])
+
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = async url => {
+      expect(new URL(url).pathname).toBe("/v1/models")
+      return Response.json({ data: [{ id: "gpt-6.3-astra" }] })
+    }
+    const models = await plugin.provider.models({ models: {} }, {
+      auth: { type: "api", key: "sk-fast-tier-test" },
+    })
+    expect(models["gpt-6.3-astra"].serviceTiers).toEqual(["priority"])
+  } finally {
+    globalThis.fetch = original
+  }
+
+  const normalized = JSON.parse(normalizeResponsesBody(JSON.stringify({
+    model: "gpt-6.3-astra", input: "test", service_tier: "priority",
+  })))
+  expect(normalized.service_tier).toBe("priority")
+})
+
+test("Magpie 回退到内置模型列表时仍可选择 Astra Fast", async () => {
+  const plugin = await XingchiPlugin({ client: {} }, {})
+  // Magpie 从 config 重建的模型不含 serviceTiers，以列表引用识别请求失败时的回退。
+  const models = {
+    "gpt-6.3-astra": { id: "gpt-6.3-astra", limit: { context: 512000 } },
+    "gpt-6.1-sol": { id: "gpt-6.1-sol" },
+  }
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = async () => new Response(null, { status: 503 })
+    const fallback = await plugin.provider.models({ models }, { auth: { type: "api", key: "test" } })
+    expect(fallback).toBe(models)
+    expect(fallback["gpt-6.3-astra"].serviceTiers).toEqual(["priority"])
+    expect(fallback["gpt-6.3-astra"].limit.context).toBe(512000)
+    expect(fallback["gpt-6.1-sol"].serviceTiers).toBeUndefined()
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("显式配置的 UA 优先", () => {
@@ -133,20 +174,20 @@ test("非法 JSON 原样返回", () => {
   expect(normalizeResponsesBody("not json")).toBe("not json")
 })
 
-test("max/ultra 落到 xhigh（上游只认 high 和 xhigh）", () => {
+test("max 原样发送，ultra 映射到上游接受的 max", () => {
   const max = JSON.parse(
     normalizeResponsesBody(JSON.stringify({ model: "gpt-6.1-sol", input: "hi", reasoning: { effort: "max" } })),
   )
-  expect(max.reasoning.effort).toBe("xhigh")
+  expect(max.reasoning.effort).toBe("max")
   expect(max.reasoning.summary).toBe("auto")
 
   const ultra = JSON.parse(
     normalizeResponsesBody(JSON.stringify({ model: "gpt-6.1-sol", input: "hi", reasoning: { effort: "ultra" } })),
   )
-  expect(ultra.reasoning.effort).toBe("xhigh")
+  expect(ultra.reasoning.effort).toBe("max")
 
   // low/medium/high 保持原样
-  for (const e of ["low", "medium", "high", "xhigh"]) {
+  for (const e of ["low", "medium", "high", "xhigh", "max"]) {
     const out = JSON.parse(
       normalizeResponsesBody(JSON.stringify({ model: "gpt-6.1-sol", input: "hi", reasoning: { effort: e } })),
     )

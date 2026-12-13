@@ -100,7 +100,7 @@ const MODELS = {
   "gpt-6-astra": { name: "GPT-6 Astra", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-6.1-sol": { name: "GPT-6.1 Sol", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-6.1-terra": { name: "GPT-6.1 Terra", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-6.3-astra": { name: "GPT-6.3 Astra", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max", "persistent"] },
+  "gpt-6.3-astra": { name: "GPT-6.3 Astra", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max", "persistent"], serviceTiers: ["priority"] },
   "gpt-5.5": { name: "GPT-5.5", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-5.4": { name: "GPT-5.4", context: 1050000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-5.4-mini": { name: "GPT-5.4 Mini", context: 400000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
@@ -718,12 +718,12 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
   if ("previous_response_id" in body) delete body.previous_response_id
   body.store = false
 
-  // GPT 推理档位：上游把 max 静默忽略，所以 max/ultra 落到 xhigh。
+  // 星驰 GPT Responses 接受 max，但拒绝 ultra；将 ultra 映射到 max。
   // Claude 支持自己的 effort，不套用 GPT 的降级和摘要规则。
   if (!isClaudeModel(body.model) && body.reasoning && typeof body.reasoning === "object") {
     const effort = String(body.reasoning.effort ?? "").toLowerCase()
     let next = body.reasoning
-    if (effort === "max" || effort === "ultra") next = { ...next, effort: "xhigh" }
+    if (effort === "ultra") next = { ...next, effort: "max" }
     // 明确要一次摘要（上游愿意转发时一定转发）
     if (next.summary === undefined) next = { ...next, summary: "auto" }
     body.reasoning = next
@@ -768,7 +768,17 @@ function modelEntry(spec, id, toolCall = true) {
     tool_call: toolCall,
     modalities: { input: ["text"] },
     variants,
+    ...(spec.serviceTiers ? { serviceTiers: spec.serviceTiers } : {}),
   }
+}
+
+// Magpie 从 config 重建模型时会漏掉 serviceTiers。保留原列表引用，供宿主识别回退。
+function fallbackModels(models) {
+  for (const [id, model] of Object.entries(models ?? {})) {
+    const tiers = MODELS[id]?.serviceTiers
+    if (tiers && model) model.serviceTiers ??= tiers
+  }
+  return models
 }
 
 // magpie 的 models 钩子读的是内部形状：推理能力在 capabilities 里，
@@ -2122,7 +2132,7 @@ export const XingchiPlugin = async (input, options) => {
       id: PROVIDER,
       async models(provider, { auth } = {}) {
         const key = apiKeyOf(auth)
-        if (!key) return provider.models
+        if (!key) return fallbackModels(provider.models)
         const ua = pickUserAgent(null, userAgent)
         const token = String(panelTokenOf(auth) ?? "").trim()
 
@@ -2231,12 +2241,12 @@ export const XingchiPlugin = async (input, options) => {
             headers: { authorization: `Bearer ${key}`, "user-agent": ua },
             signal: AbortSignal.timeout(15000),
           })
-          if (!res.ok) return provider.models
+          if (!res.ok) return fallbackModels(provider.models)
           const body = await res.json()
-          if (!Array.isArray(body?.data)) return provider.models
+          if (!Array.isArray(body?.data)) return fallbackModels(provider.models)
           data = body.data
         } catch {
-          return provider.models
+          return fallbackModels(provider.models)
         }
 
         const out = {}
