@@ -47,11 +47,36 @@ test("uaToken 只取斜杠前的客户端名", () => {
   expect(uaToken(undefined)).toBe(null)
 })
 
-test("白名单内的 UA 保留，其余替换成默认客户端", () => {
+test("保留受支持的 Codex CLI UA，其余替换成符合最低版本要求的默认客户端", () => {
   expect(pickUserAgent("claude-cli/2.0.0")).toBe("claude-cli/2.0.0")
   expect(pickUserAgent("cursor/1.0")).toBe("cursor/1.0")
+  expect(pickUserAgent("codex_cli_rs/0.177.4 (Windows; x86_64)")).toBe("codex_cli_rs/0.177.4 (Windows; x86_64)")
   expect(pickUserAgent("Bun/1.4.2")).toBe(DEFAULT_UA)
   expect(pickUserAgent(null)).toBe(DEFAULT_UA)
+  expect(DEFAULT_UA).toBe("opencode/2.4.5")
+})
+
+test("Responses 请求保留 Codex CLI UA 发往星驰", async () => {
+  const original = globalThis.fetch
+  const sent = []
+  try {
+    globalThis.fetch = async (_input, init) => {
+      sent.push(new Headers(init.headers).get("user-agent"))
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await XingchiPlugin({}, {})
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "codex_cli_rs/0.177.4" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "ping" }),
+    })
+
+    expect(response.ok).toBe(true)
+    expect(sent).toEqual(["codex_cli_rs/0.177.4"])
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("GPT-6.3 Astra 暴露 persistent 和 Codex Fast 服务档位", async () => {

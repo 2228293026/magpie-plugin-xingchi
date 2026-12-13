@@ -2,13 +2,9 @@
 //
 // 三个网关特性必须在这里处理：
 //
-// 1) UA 白名单：网关按 User-Agent 的第一段（"/" 之前）判定客户端，只放行
-//    真实的编程客户端。实测规则：
-//      - 只看第一段，版本号不参与校验（opencode/任意版本都放行，zzz/ 拒绝）；
-//      - 大小写不敏感（OPENCODE/1.0 与 opencode/1.0 都放行）；
-//      - 必须是 "<token>/..." 的形式，单独的 opencode 被拒。
-//    网关自报的支持列表（Codex、Kilo、Roo、Copilot、Grok 等）与实际放行集
-//    不一致——codex_cli_rs、kilo、roo、copilot、grok-cli 实测都被 403 拒绝。
+// 1) UA 客户端白名单：星驰会按 User-Agent 判断编程客户端，并对部分客户端检查最低版本。
+//    当前网关提示要求 OpenCode >= 2.0.0、Codex CLI >= 0.150。Codex 的请求 UA
+//    使用 codex_cli_rs/<版本>，必须保留这个 token，不能回退成旧版 OpenCode。
 //    Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝。
 //    所以每次请求都要显式带一个放行的客户端 token；上游 agent 自带的 UA
 //    若已在名单里就保留，否则换成 UA_PRESETS 里的默认项。
@@ -49,6 +45,7 @@ const PANEL_LOGIN = `${PANEL_SITE}/login`
 const ALLOWED_UA_TOKENS = new Set([
   "claude-cli",
   "claude-code",
+  "codex_cli_rs",
   "opencode",
   "omp",
   "pi",
@@ -66,11 +63,10 @@ const ALLOWED_UA_TOKENS = new Set([
   "roo-code",
 ])
 
-// 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身
-// （版本号取各自 npm 上的当前版本）。
-// 供 options.userAgent 选择，也用作默认 UA。
+// User-Agent 预设使用客户端真实的 token 和版本格式。OpenCode 默认版本须符合
+// 星驰当前要求的 >= 2.0；其余预设可通过 options.userAgent 显式选择。
 const UA_PRESETS = {
-  opencode: "opencode/1.19.6",
+  opencode: "opencode/2.4.5",
   claude: "claude-cli/2.1.327 (external, cli)",
   cline: "Cline/3.0.74",
   cursor: "Cursor/1.0.3",
