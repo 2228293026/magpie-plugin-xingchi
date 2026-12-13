@@ -634,8 +634,9 @@ dedicated`），账号没有那笔余额时列出来也是 503，所以名字后
 
 ## 思考等级与「思考过程」显示
 
-模型清单里的等级就是 magpie 发给厂商的 `reasoning.effort`：low / medium / high /
-xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理）。
+模型清单列出的思考档位通常对应 Responses 请求里的 `reasoning.effort`。
+星驰的 Codex 模型目录为 `gpt-6.3-astra` 列出了 `persistent`（持续思考），插件会显示这一档，选中后原样发送。
+`max` 和 `ultra` 在 GPT 的 Responses 请求中仍沿用原来的兼容处理，转成 `xhigh`。
 
 **思考一定会跑，但「思考过程」不一定显示得出来。** 实测（同一个问题、同一个
 模型、`effort=high`、连发 6 次）：
