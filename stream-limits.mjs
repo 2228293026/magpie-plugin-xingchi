@@ -1,5 +1,5 @@
 import { parseTurnFeedback } from "./turn-limits.mjs"
-import { recoveryFailure } from "./recovery.mjs"
+import { hasResponseOutput, recoveryFailure } from "./recovery.mjs"
 
 const MAX_PREFIX_BYTES = 64 * 1024
 
@@ -25,6 +25,7 @@ class StreamLimits {
   feedback
   errorCode
   failure
+  initialFailure
 
   constructor(recovery = false) {
     this.recovery = recovery
@@ -45,6 +46,10 @@ class StreamLimits {
       try { payload = JSON.parse(data) } catch { continue }
       const type = payload?.type ?? event
       const failure = this.recovery ? recoveryFailure(payload, type) : undefined
+      if (!this.started && hasResponseOutput(payload)) this.started = true
+      if (!this.started && !this.ended && (type === "response.failed" || type === "error")) {
+        this.initialFailure = failure ?? recoveryFailure(payload, type)
+      }
       if (type === "response.failed" || type === "error" || failure) {
         const error = payload?.response?.error ?? payload?.error ?? payload
         if (typeof error?.code === "string") this.errorCode = error.code
@@ -62,17 +67,13 @@ class StreamLimits {
           !(this.recovery && emptyPrelude(type, payload))) {
         this.started = true
       }
-      if (payload?.response?.output?.length) this.started = true
-      if (this.recovery && (payload?.output?.length || payload?.output_text?.length || payload?.choices?.length)) {
-        this.started = true
-      }
     }
     if (this.text.length > MAX_PREFIX_BYTES) this.text = ""
   }
 }
 
 // Only the short stream prelude is held. Once output is available, every byte is forwarded in order.
-export async function inspectStreamTurnLimit(response, onLimit, { peek = true, startupTimeoutMs = 1000, recovery = false } = {}) {
+export async function inspectStreamTurnLimit(response, onLimit, { peek = true, startupTimeoutMs = 1000, recovery = false, onFailure } = {}) {
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
     return { response }
   }
@@ -84,6 +85,12 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   let bytes = 0
   let observed
   const remember = async () => {
+    // 即使没有预读，转发过程中遇到的首个失败帧也能更新模型能力，不触发重放。
+    if (scanner.initialFailure) {
+      const failure = scanner.initialFailure
+      scanner.initialFailure = undefined
+      try { await onFailure?.(failure) } catch {}
+    }
     if (scanner.feedback === undefined) return
     const signature = JSON.stringify(scanner.feedback)
     if (signature === observed) return

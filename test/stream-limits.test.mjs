@@ -64,7 +64,7 @@ test.each([200, 400])("SSE HTTP %s 的模型回复计数可重试，同一用户
       cancel() { cancelled++ },
     }), status)
   }, async () => {
-    expect(await (await send(await client(), toolHistory())).text()).toBe(added + completed)
+    expect(await (await send(await client({ presetTurnLimits: false }), toolHistory())).text()).toBe(added + completed)
     expect(sent).toHaveLength(2)
     expect(sent[0]).toBe(105)
     expect(sent[1]).toBeLessThan(100)
@@ -79,7 +79,7 @@ test("已经输出的模型超限流不重放，下一次请求使用模型预�
     sent.push(body.input.filter(item => item.type === "function_call").length)
     return response(sent.length === 1 ? first : added + completed)
   }, async () => {
-    const loader = await client()
+    const loader = await client({ presetTurnLimits: false })
     expect(await (await send(loader, toolHistory())).text()).toBe(first)
     expect(sent).toEqual([105])
     expect(await (await send(loader, toolHistory())).text()).toBe(added + completed)
@@ -143,6 +143,41 @@ test("后续块中的限轮错误也会被观察，不重新发送已经开始�
     await (await send(loader)).text()
     expect(sent).toEqual([21, 16])
   })
+})
+
+test.each([false, true])("工具拒绝帧按原字节转发并更新下一次模型清单，预读=%s", async peek => {
+  const auth = { type: "api", key: `stream-fixture-${peek}` }
+  const model = "gpt-learn-sse"
+  const plugin = await XingchiPlugin({}, { upstreamRecovery: peek })
+  const loader = await plugin.auth.loader(async () => auth)
+  const error = event("response.failed", { response: { status: "failed", error: {
+    message: "This account only supports Chat Completions",
+  } } })
+  const original = globalThis.fetch
+  let posts = 0
+  try {
+    const streams = [event("response.output_text.delta", { delta: error }) + completed, added + error, created + error]
+    globalThis.fetch = async url => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [{ id: model }] })
+      const raw = streams[posts++]
+      return response(new ReadableStream({ start(controller) {
+        controller.enqueue(encoder.encode(raw.slice(0, -10)))
+        controller.enqueue(encoder.encode(raw.slice(-10)))
+        controller.close()
+      } }))
+    }
+    for (const raw of streams) {
+      const res = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+        method: "POST", body: JSON.stringify({ model, stream: true, input: "hi", tools: [{ type: "function", name: "test" }] }),
+      })
+      expect(await res.text()).toBe(raw)
+      const models = await plugin.provider.models({}, { auth })
+      expect(models[model].tool_call).toBe(raw !== created + error)
+    }
+    expect(posts).toBe(3)
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("普通 SSE 上游错误及助手文本里的伪错误不会变成轮次上限", async () => {

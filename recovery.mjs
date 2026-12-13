@@ -5,12 +5,20 @@ const LOOP = /loop[_ ]?detected|request[_ ]?loop|looped back/i
 const CONNECTION = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"])
 const MAX_ERROR_BYTES = 64 * 1024
 
-export function recoveryRequestAllowed(input, init, baseUrl, body) {
+export function isResponsesPost(input, init, baseUrl) {
   try {
     const url = new URL(input?.url ?? String(input))
     const base = new URL(baseUrl)
-    if (url.origin !== base.origin || url.pathname !== `${base.pathname.replace(/\/$/, "")}/responses` ||
-        String(init?.method ?? input?.method ?? "GET").toUpperCase() !== "POST") return false
+    return url.origin === base.origin && url.pathname === `${base.pathname.replace(/\/$/, "")}/responses` &&
+      String(init?.method ?? input?.method ?? "GET").toUpperCase() === "POST"
+  } catch {
+    return false
+  }
+}
+
+export function recoveryRequestAllowed(input, init, baseUrl, body) {
+  if (!isResponsesPost(input, init, baseUrl)) return false
+  try {
     const parsed = JSON.parse(body)
     return /^gpt-/i.test(parsed?.model ?? "") &&
       (typeof parsed.input === "string" || Array.isArray(parsed.input)) &&
@@ -42,8 +50,25 @@ export function recoveryFailure(payload, eventType) {
   }
 }
 
+export function hasResponseOutput(payload) {
+  return [payload, payload?.response].some(value =>
+    Array.isArray(value?.output) && value.output.length > 0 ||
+    typeof value?.output_text === "string" && value.output_text.length > 0 ||
+    Array.isArray(value?.choices) && value.choices.length > 0)
+}
+
+// 只认通道明确拒绝工具调用的措辞。拒绝并行调用、某个 tool_choice 或特定格式不代表禁用工具。
+export function rejectsToolCalls(failure, httpStatus) {
+  if (!failure || [httpStatus, failure.status].some(status => status != null && ![200, 400, 422].includes(status))) return false
+  const message = failure.message?.trim() ?? ""
+  if (/rate[_ ]?limit|quota|billing|auth|permission|client_not_allowed|session_turn_limit/i.test(`${failure.code} ${failure.type} ${message}`)) return false
+  return /\bonly supports chat completions\b/i.test(message) ||
+    /\bdoes not support (?:tools|functions|function calling|tool calls?)[.!]?$/i.test(message) ||
+    /^(?:tool[_ ]?calls?|tools) (?:is |are )?not (?:supported|available|allowed)(?: (?:for|on|by) this (?:model|account))?[.!]?$/i.test(message)
+}
+
 export function recoveryKind(failure) {
-  if (!failure) return undefined
+  if (!failure || rejectsToolCalls(failure)) return undefined
   const text = [failure.code, failure.type, failure.message].filter(Boolean).join(" ")
   // 永久错误优先，不能因为 status=503 或附带 upstream_error 就重试。
   if (PERMANENT.test(text)) return undefined

@@ -45,6 +45,7 @@
     "maxConcurrency": 4,
     "options": {
       "historyPacking": true,
+      "presetTurnLimits": true,
       "upstreamRecovery": false,
       "autoProvisionKeys": false,
       "probeToolCapabilities": false,

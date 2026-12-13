@@ -106,6 +106,45 @@ test("第一次超限学习上限并重试，下一次直接按已知上限封�
   })
 })
 
+test("默认开启 100 轮预设，首发保留 95 次原生调用，关闭预设或打包时保留原文", async () => {
+  const input = toolConversation(105)
+  const sent = []
+  await withFetch((_url, _init, body) => {
+    sent.push(body.input)
+    return Response.json({ status: "completed", output: [] })
+  }, async () => {
+    const client = await loader()
+    await send(client, toolConversation(95))
+    await send(client, input, { binary: true, model: "gpt-6.3-astra" })
+    await send(await loader({ presetTurnLimits: true, historyPacking: false }), input)
+    await send(await loader({ presetTurnLimits: false }), input)
+    expect(sent).toHaveLength(4)
+    expect(sent[0]).toEqual(toolConversation(95))
+    expect(sent[1].filter(item => item.type === "function_call")).toHaveLength(95)
+    expect(reconstruct(sent[1])).toEqual(input)
+    expect(sent[2]).toEqual(input)
+    expect(sent[3]).toEqual(input)
+  })
+})
+
+test("预设服从实际模型反馈，零预算重试和重启后都有效", async () => {
+  await withDirectory(async directory => {
+    const input = toolConversation(105)
+    const sent = []
+    await withFetch((_url, _init, body) => {
+      sent.push(body.input.filter(item => item.type === "function_call").length)
+      return sent.length === 1 ? Response.json({
+        error: { code: "session_turn_limit_exceeded", max_model_turns: 1 },
+      }, { status: 400 }) : Response.json({ status: "completed" })
+    }, async () => {
+      for (let i = 0; i < 2; i++) {
+        expect((await send(await loader({ presetTurnLimits: true }, auth, directory), input)).status).toBe(200)
+      }
+      expect(sent).toEqual([95, 0, 0])
+    })
+  })
+})
+
 test("只有两条用户消息的 105 次模型工具回复也能动态合并并保留全部原文", async () => {
   const sent = []
   const input = toolConversation(105)
@@ -117,7 +156,7 @@ test("只有两条用户消息的 105 次模型工具回复也能动态合并并
       message: `当前会话模型已回复 ${replies} 轮，达到上限。This conversation has reached ${replies} model turns. Run /compact to continue.`,
     } }, { status: 400 }) : Response.json({ status: "completed", output: [] })
   }, async () => {
-    const client = await loader()
+    const client = await loader({ presetTurnLimits: false })
     expect((await send(client, input)).status).toBe(200)
     expect(sent).toHaveLength(2)
     expect(sent[1].filter(item => item.type === "function_call").length).toBeLessThan(100)
@@ -139,7 +178,7 @@ test("单个用户任务也能重试模型超限，二进制请求和重启后�
         message: "This conversation has reached 105 model turns. Run /compact.",
       } }, { status: 400 }) : Response.json({ status: "completed", output: [] })
     }, async () => {
-      expect((await send(await loader({}, auth, directory), input, { binary: true })).status).toBe(200)
+      expect((await send(await loader({ presetTurnLimits: false }, auth, directory), input, { binary: true })).status).toBe(200)
       expect(sent).toHaveLength(2)
       expect(sent.every(row => row.binary)).toBe(true)
       expect(reconstruct(sent[1].input)).toEqual(input)
@@ -152,7 +191,7 @@ test("单个用户任务也能重试模型超限，二进制请求和重启后�
   })
 })
 
-test("模型预算到期后恢复原生历史，成功请求不永久锁住较小预算", async () => {
+test("模型预算到期后默认恢复预设，关闭预设时恢复原生历史", async () => {
   await withDirectory(async directory => {
     const scope = turnLimitScope(base, auth.key, model, "model")
     const old = createTurnLimitCache(directory, { now: () => Date.now() - TURN_LIMIT_TTL_MS - 1 })
@@ -164,7 +203,11 @@ test("模型预算到期后恢复原生历史，成功请求不永久锁住较�
       return Response.json({ status: "completed", output: [] })
     }, async () => {
       expect((await send(await loader({}, auth, directory), input)).status).toBe(200)
-      expect(sent).toEqual([input])
+      expect(sent[0].filter(item => item.type === "function_call")).toHaveLength(95)
+      expect(reconstruct(sent[0])).toEqual(input)
+      expect((await send(await loader({ presetTurnLimits: false }, auth, directory), input)).status).toBe(200)
+      expect(sent).toHaveLength(2)
+      expect(sent[1]).toEqual(input)
       expect(await createTurnLimitCache(directory).get(scope)).toBeUndefined()
     })
   })
@@ -255,7 +298,7 @@ test("旧缓存失效后允许上限提高到 100，不再固定封装 20 轮以
       sent.push(body)
       return userCount(body.input) > 100 ? exceeded(100) : Response.json({ output: [] })
     }, async () => {
-      const client = await loader({}, auth, directory)
+      const client = await loader({ presetTurnLimits: false }, auth, directory)
       expect((await send(client, 51)).status).toBe(200)
       expect(sent.map(body => userCount(body.input))).toEqual([51])
       expect(sent[0].input).toEqual(conversation(51))

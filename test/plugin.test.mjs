@@ -463,18 +463,18 @@ test("tickLottery：没有新消费时只读状态，绝不抽奖", async () => 
       if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 2, available_blind_boxes: 1, total_tickets: 5 } })
       return Response.json({ code: 1, message: "不该有动作 " + path }, { status: 400 })
     })
-    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const input = { directory: dir, client: {} }
     const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
     const base = "https://api.xingchiapi.com"
     const ua = "opencode/1.19.6"
     // 消费没变（没传消费 → 视为"没有新消费"）：最多读一次状态卡片，绝不发抽奖动作。
-    const win = await tickLottery(null, auth, base, ua, undefined)
+    const win = await tickLottery(input, auth, base, ua, undefined)
     expect(paths).not.toContain("/lottery/draw")
     expect(paths).not.toContain("/lottery/blind-box/open")
     expect(win?.name).toBe("转盘抽奖")
     // 第二次：卡片有缓存，连 /lottery 都不再读了。
     const before = paths.length
-    await tickLottery(null, auth, base, ua, undefined)
+    await tickLottery(input, auth, base, ua, undefined)
     expect(paths.length).toBe(before)
   } finally {
     globalThis.fetch = original
@@ -496,16 +496,16 @@ test("tickLottery：消费增长才抽一次，之后没涨不再抽", async () 
       }
       return Response.json({ code: 1 }, { status: 400 })
     })
-    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const input = { directory: dir, client: {} }
     const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
     const base = "https://api.xingchiapi.com"
     const ua = "opencode/1.19.6"
     // 首次：消费 500 → 抽一次（stepLottery 一次只抽一个，且返回 ticketsLeft=2 有剩票）
-    await tickLottery(null, auth, base, ua, 500)
+    await tickLottery(input, auth, base, ua, 500)
     expect(draws).toBe(1)
     // 消费没变：不会因为"还剩 2 张票"就继续抽吗？——有剩票时会继续清，但冷却内不动作。
     const before = paths.length
-    await tickLottery(null, auth, base, ua, 500)
+    await tickLottery(input, auth, base, ua, 500)
     // 冷却内（<3 分钟）不发动作
     expect(paths.slice(before).some((p) => p === "/lottery/draw")).toBe(false)
   } finally {
@@ -523,11 +523,11 @@ test("tickLottery：不同账号各自独立判断消费与节流", async () => 
       if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 0 } }) }
       return Response.json({ code: 1 }, { status: 400 })
     })
-    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const input = { directory: dir, client: {} }
     const base = "https://api.xingchiapi.com"
     const ua = "opencode/1.19.6"
-    await tickLottery(null, { type: "api", key: "k1", accountId: "a@b.com", metadata: { panelToken: "t" } }, base, ua, 500)
-    await tickLottery(null, { type: "api", key: "k2", accountId: "c@d.com", metadata: { panelToken: "t" } }, base, ua, 500)
+    await tickLottery(input, { type: "api", key: "k1", accountId: "a@b.com", metadata: { panelToken: "t" } }, base, ua, 500)
+    await tickLottery(input, { type: "api", key: "k2", accountId: "c@d.com", metadata: { panelToken: "t" } }, base, ua, 500)
     // 两个不同账号各自都该抽一次
     expect(draws).toBe(2)
   } finally {
@@ -546,11 +546,11 @@ test("tickLottery：消费增长但面板还没计入时，留重试", async () 
       if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 0 } }) }
       return Response.json({ code: 1 }, { status: 400 })
     })
-    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const input = { directory: dir, client: {} }
     const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
     const base = "https://api.xingchiapi.com"
     const ua = "opencode/1.19.6"
-    await tickLottery(null, auth, base, ua, 500)
+    await tickLottery(input, auth, base, ua, 500)
     // 没票 → 没抽，但这次消费还没被"确认"，下轮应继续尝试（不是一次性推进 spent）
     expect(draws).toBe(0)
     // 直接读落盘的 gate，确认 spent 没被推进（留着重试）
@@ -578,12 +578,12 @@ test("tickLottery：已确认有剩余票时用 3 分钟短间隔清空，不卡
       }
       return Response.json({ code: 1 }, { status: 400 })
     })
-    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const input = { directory: dir, client: {} }
     const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
     const base = "https://api.xingchiapi.com"
     const ua = "opencode/1.19.6"
     // 首轮消费驱动：抽一次，剩 2 票
-    await tickLottery(null, auth, base, ua, 500)
+    await tickLottery(input, auth, base, ua, 500)
     expect(draws).toBe(1)
     // 模拟时间流逝：把落盘的时间戳往前拨 4 分钟（>3 分钟待办间隔，但 <2 小时消费间隔）
     const path = join(dir, "xingchi-lottery-gate.json")
@@ -593,7 +593,7 @@ test("tickLottery：已确认有剩余票时用 3 分钟短间隔清空，不卡
     await writeFile(path, JSON.stringify(gate))
     // 清掉模块内缓存，强制从磁盘重读改过的时间戳
     _internal.resetLotteryGateCache()
-    await tickLottery(null, auth, base, ua, 500)
+    await tickLottery(input, auth, base, ua, 500)
     // 有剩票 → 用 3 分钟间隔，4 分钟后应该已经清了一张
     expect(draws).toBe(2)
   } finally {
@@ -1783,10 +1783,13 @@ test("单 key 的工具能力与宿主字段同步，缓存结果也保持一致
   }
 })
 
-test("工具探测限流时保留能力并允许下次重试", async () => {
+test("工具探测限流后保留能力，30 分钟内不重复探测，到期允许重试", async () => {
   const original = globalThis.fetch
+  const originalNow = Date.now
+  let now = Date.now()
   let probes = 0
   try {
+    Date.now = () => now
     globalThis.fetch = async (url) => {
       if (String(url).endsWith("/models")) {
         return Response.json({ data: [{ id: "test-tool-probe-retry" }] })
@@ -1804,11 +1807,18 @@ test("工具探测限流时保留能力并允许下次重试", async () => {
     const first = await plugin.provider.models({ models: {} }, { auth })
     expect(first["test-tool-probe-retry"].tool_call).toBe(true)
     expect(first["test-tool-probe-retry"].capabilities.toolcall).toBe(true)
+    now += 30 * 60 * 1000 - 1
+    const cooling = await plugin.provider.models({ models: {} }, { auth })
+    expect(cooling["test-tool-probe-retry"].tool_call).toBe(true)
+    expect(cooling["test-tool-probe-retry"].capabilities.toolcall).toBe(true)
+    expect(probes).toBe(1)
+    now++
     const second = await plugin.provider.models({ models: {} }, { auth })
     expect(second["test-tool-probe-retry"].tool_call).toBe(false)
     expect(second["test-tool-probe-retry"].capabilities.toolcall).toBe(false)
     expect(probes).toBe(2)
   } finally {
+    Date.now = originalNow
     globalThis.fetch = original
   }
 })

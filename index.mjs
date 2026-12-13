@@ -34,7 +34,10 @@ import { openBrowserSession, browserUnavailableMessage } from "./browser.mjs"
 import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
-import { recoveryFailure, recoveryPlan, recoveryRequestAllowed, recoveryTransportFailure, readRecoveryJSON, waitForRecovery } from "./recovery.mjs"
+import {
+  hasResponseOutput, isResponsesPost, rejectsToolCalls, recoveryFailure, recoveryPlan,
+  recoveryRequestAllowed, recoveryTransportFailure, readRecoveryJSON, waitForRecovery,
+} from "./recovery.mjs"
 
 const PROVIDER = "xingchi"
 const BASE_URL = "https://api.xingchiapi.com/v1"
@@ -306,25 +309,18 @@ function isActiveKey(key) {
   return status === "" || status === "active" || status === "enabled"
 }
 
-// 分组信息缓存：面板的分组（名字、倍率）是站点级的，各账号通用。
-// 有面板会话的账号会把分组信息放进这里；只有 API key 的账号（没有面板会话）
-// 等一下就能拿到，名字照样带倍率。
-let groupCache = null
-
-// 分组信息缓存放在 magpie 的配置目录里：magpie 的模型列举是串行的，只有 API key
-// 的账号会排在前面，它读文件就知道别的渠道叫什么、倍率多少。
+// 同一插件实例的账号共享面板分组信息。单 key 账号先列模型时可从磁盘读取倍率。
 //
 // 不能放在插件自己旁边：magpie 每秒扫一遍按路径安装的插件目录，文件一动就判定
 // 宿主过期，把正在服务请求的插件宿主杀掉重启——正在传的上游连接因此被重置，
 // 请求报 502（ECONNRESET）。所以落在配置目录（宿主 cwd），那里不受影响。
 const GROUPS_FILE = "xingchi-groups.json"
 
-// magpie 传给插件的配置目录（input.directory / input.worktree 都是它）。
-let magpieDir = ""
-
-function groupsFilePath() {
-  if (!magpieDir) return null
-  return joinPath(magpieDir, GROUPS_FILE)
+function groupCacheStore(directory, baseUrl) {
+  const file = baseUrl === BASE_URL ? GROUPS_FILE
+    : `xingchi-groups-${createHash("sha256").update(baseUrl).digest("hex")}.json`
+  return { path: directory ? joinPath(directory, file) : null, legacy: baseUrl === BASE_URL,
+    current: null, lastText: "" }
 }
 
 // 旧版本把缓存写在插件目录里：读它，是为了迁移过来而不是从头再列一遍。
@@ -336,13 +332,9 @@ function legacyGroupsFilePath() {
   }
 }
 
-// 写过的内容：内容没变就不写，免得白白动一次磁盘。
-let lastGroupCacheText = ""
-
-async function readGroupCache() {
-  const path = groupsFilePath()
-  const legacy = legacyGroupsFilePath()
-  for (const p of [path, legacy]) {
+async function readGroupCache(store) {
+  if (store.current) return store.current
+  for (const p of [store.path, store.legacy && legacyGroupsFilePath()]) {
     if (!p) continue
     try {
       const data = JSON.parse(await readFile(p, "utf8"))
@@ -354,8 +346,9 @@ async function readGroupCache() {
   return null
 }
 
-async function writeGroupCache(data) {
-  const path = groupsFilePath()
+async function writeGroupCache(store, data) {
+  store.current = data
+  const { path } = store
   if (!path) return
   let text
   try {
@@ -363,10 +356,10 @@ async function writeGroupCache(data) {
   } catch {
     return
   }
-  if (text === lastGroupCacheText) return
+  if (text === store.lastText) return
   try {
     await writeFile(path, text, "utf8")
-    lastGroupCacheText = text
+    store.lastText = text
   } catch {
     // 写不了也不影响列模型
   }
@@ -497,9 +490,9 @@ function ensureGroupKeys(panelBase, token, ua, primaryKey, provision = false) {
 }
 
 // 某个 key 能用的模型
-async function listModelsForKey(key, ua) {
+async function listModelsForKey(baseUrl, key, ua) {
   try {
-    const res = await fetch(`${BASE_URL}/models`, {
+    const res = await fetch(`${baseUrl}/models`, {
       headers: { authorization: `Bearer ${key}`, "user-agent": ua },
       signal: AbortSignal.timeout(15000),
     })
@@ -783,13 +776,13 @@ function fallbackModels(models) {
 
 // magpie 的 models 钩子读的是内部形状：推理能力在 capabilities 里，
 // 发给厂商的模型名在 api.id 里。形状不对，magpie 会当成"这个模型不推理"。
-function wireEntry(entry, { apiId, name, rate, reasoning = true } = {}) {
+function wireEntry(entry, { apiId, baseUrl, name, rate, reasoning = true }) {
   const claude = isClaudeModel(entry.id)
   const out = {
     ...entry,
     id: apiId ?? entry.id,
     name: name ?? entry.name,
-    api: { id: apiId ?? entry.id, url: BASE_URL, npm: claude ? "@ai-sdk/anthropic" : "@ai-sdk/openai" },
+    api: { id: apiId ?? entry.id, url: baseUrl, npm: claude ? "@ai-sdk/anthropic" : "@ai-sdk/openai" },
     capabilities: {
       temperature: true,
       reasoning,
@@ -802,12 +795,6 @@ function wireEntry(entry, { apiId, name, rate, reasoning = true } = {}) {
   }
   if (typeof rate === "number") out.rate = rate
   return out
-}
-
-// 同时更新配置形状与宿主内部形状，避免工具能力互相矛盾。
-function setToolSupport(entry, supported) {
-  entry.tool_call = supported
-  entry.capabilities.toolcall = supported
 }
 
 // 探测一个模型能不能带工具调用。
@@ -851,48 +838,53 @@ async function probeToolSupport(baseUrl, key, model, ua) {
       signal: AbortSignal.timeout(20000),
     })
     const text = await res.text()
-    if (res.ok) return true
-    let message = text
+    if (res.redirected) return null
+    let failure
     try {
-      message = JSON.parse(text)?.error?.message ?? text
-    } catch {}
-    // 明确的"不支持工具"才是 false。
-    // 注意别把"模型不在账号池里"（not supported by any configured account）
-    // 也算进去——那是"这次没测出来"，不是"这个模型不支持工具"。
-    if (/only supports chat completions|does not support (tool|function)|tool[_ ]?call[s]? (is |are )?not (supported|available)|tools? (is |are )?not (supported|available|allowed)/i.test(message)) {
-      return false
+      const payload = JSON.parse(text)
+      failure = recoveryFailure(payload, res.ok ? undefined : "error")
+      if (res.ok && !failure && payload?.status !== "failed") return true
+    } catch {
+      if (!res.ok) failure = { message: text }
     }
-    return null
+    return rejectsToolCalls(failure, res.status) ? false : null
   } catch {
     return null
   }
 }
 
-// 探测结果按 (网关, key, 模型) 缓存，TTL 6 小时：账号池不会几分钟一变，
-// 没必要每次登录都重打一轮探测。
+// null 只表示暂时没测出来，冷却期间不改模型能力。undefined 表示无缓存。
 const PROBE_TTL_MS = 6 * 60 * 60 * 1000
+const PROBE_MISS_TTL_MS = 30 * 60 * 1000
 const PROBE_CACHE_FILE = "xingchi-tool-probes.json"
 const probeCacheStores = new Map()
-const probeInFlight = new Map()
+
+function validProbe(entry, now) {
+  return (typeof entry?.value === "boolean" || entry?.value === null) &&
+    Number.isSafeInteger(entry.at) && entry.at >= 0 && entry.at <= now &&
+    now - entry.at < (entry.value === null ? PROBE_MISS_TTL_MS : PROBE_TTL_MS)
+}
 
 function cacheKey(baseUrl, key, model) {
   return createHash("sha256").update(JSON.stringify([baseUrl, key, model])).digest("hex")
 }
 
-async function probeCacheStore() {
-  const path = magpieDir ? joinPath(magpieDir, PROBE_CACHE_FILE) : null
+async function probeCacheStore(directory) {
+  const path = directory ? joinPath(directory, PROBE_CACHE_FILE) : null
   if (!probeCacheStores.has(path)) {
     const loading = (async () => {
-      const store = { path, entries: {}, writing: Promise.resolve() }
+      const store = { path, entries: {}, inFlight: new Map(), writing: Promise.resolve() }
       if (path) {
         try {
           const text = await readFile(path, "utf8")
           const data = text.length <= 1024 * 1024 ? JSON.parse(text) : null
           if (data?.version === 1 && data.entries && typeof data.entries === "object" && !Array.isArray(data.entries)) {
             const now = Date.now()
-            store.entries = Object.fromEntries(Object.entries(data.entries).filter(([scope, entry]) =>
-              /^[a-f0-9]{64}$/.test(scope) && typeof entry?.value === "boolean" &&
-              Number.isSafeInteger(entry.at) && entry.at <= now && now - entry.at < PROBE_TTL_MS))
+            for (const [scope, entry] of Object.entries(data.entries)) {
+              if (/^[a-f0-9]{64}$/.test(scope) && validProbe(entry, now)) {
+                store.entries[scope] = { at: entry.at, value: entry.value }
+              }
+            }
           }
         } catch {}
       }
@@ -907,25 +899,16 @@ function resetProbeCache() {
   probeCacheStores.clear()
 }
 
-async function cachedProbe(baseUrl, key, model) {
-  const store = await probeCacheStore()
-  const hit = store.entries[cacheKey(baseUrl, key, model)]
-  if (!hit) return undefined
-  if (typeof hit.value !== "boolean" || !Number.isFinite(hit.at) || Date.now() - hit.at > PROBE_TTL_MS) {
-    delete store.entries[cacheKey(baseUrl, key, model)]
-    return undefined
-  }
-  return hit.value
+function cachedProbe(store, scope) {
+  const hit = store.entries[scope]
+  return validProbe(hit, Date.now()) ? hit.value : undefined
 }
 
-async function rememberProbe(baseUrl, key, model, value) {
-  if (value === null) return
-  const store = await probeCacheStore()
-  store.entries[cacheKey(baseUrl, key, model)] = { at: Date.now(), value }
+async function rememberProbe(store, scope, value) {
   const now = Date.now()
-  for (const [scope, entry] of Object.entries(store.entries)) {
-    if (!/^[a-f0-9]{64}$/.test(scope) || typeof entry?.value !== "boolean" ||
-        !Number.isSafeInteger(entry.at) || entry.at > now || now - entry.at >= PROBE_TTL_MS) delete store.entries[scope]
+  store.entries[scope] = { at: now, value }
+  for (const [id, entry] of Object.entries(store.entries)) {
+    if (!validProbe(entry, now)) delete store.entries[id]
   }
   if (!store.path) return
   store.writing = store.writing.then(async () => {
@@ -943,19 +926,21 @@ async function rememberProbe(baseUrl, key, model, value) {
   await store.writing
 }
 
-async function toolSupportWithCache(baseUrl, key, model, ua) {
-  const cached = await cachedProbe(baseUrl, key, model)
-  if (cached !== undefined) return cached
+async function toolSupportWithCache(store, baseUrl, key, model, ua, allowProbe) {
   const scope = cacheKey(baseUrl, key, model)
-  if (probeInFlight.has(scope)) return probeInFlight.get(scope)
+  const cached = cachedProbe(store, scope)
+  if (cached !== undefined || !allowProbe) return cached
+  if (store.inFlight.has(scope)) return store.inFlight.get(scope)
   const pending = (async () => {
     const value = await probeToolSupport(baseUrl, key, model, ua)
-    if (value !== null) await rememberProbe(baseUrl, key, model, value)
+    // 探测在途时，普通请求可能已经收到明确的工具拒绝。
+    if (cachedProbe(store, scope) === false) return false
+    await rememberProbe(store, scope, value)
     return value
   })()
-  probeInFlight.set(scope, pending)
+  store.inFlight.set(scope, pending)
   try { return await pending } finally {
-    if (probeInFlight.get(scope) === pending) probeInFlight.delete(scope)
+    store.inFlight.delete(scope)
   }
 }
 
@@ -1330,7 +1315,7 @@ function lotteryWindow(data) {
 // 返回要挂到用量卡片的窗口，或 null。
 async function tickLottery(input, auth, panelBase, ua, spent, signal = AbortSignal.timeout(3000)) {
   if (!panelTokenOf(auth)) return null
-  const store = await readLotteryGate(input?.directory ?? input?.worktree ?? magpieDir)
+  const store = await readLotteryGate(input?.directory ?? input?.worktree)
   const key = emailOf(auth) || apiKeyOf(auth) || "default"
   // 锁住检查、动作和落盘的完整过程，不能只串行化最后的写文件。
   const previous = store.accounts.get(key) ?? Promise.resolve()
@@ -1551,18 +1536,35 @@ export const _internal = {
 
 export const XingchiPlugin = async (input, options) => {
   // magpie 的配置目录：分组缓存放在那里，插件目录不能放（见 GROUPS_FILE 那段）。
-  magpieDir = String(input?.directory ?? input?.worktree ?? "").trim()
-  const baseUrl = options?.baseUrl ?? BASE_URL
+  const magpieDir = String(input?.directory ?? input?.worktree ?? "").trim()
+  const baseUrl = String(options?.baseUrl ?? BASE_URL).replace(/\/+$/, "")
   // 面板地址默认跟着网关走（同一个主机的 /api/v1），也可以单独配。
   const panelBase = options?.panelBaseUrl ?? panelBaseFrom(baseUrl)
   // Responses 可选预设 UA；Claude 请求沿用真实客户端发送的 UA。
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
+  // 预设只用于冷启动。packResponsesHistory 自己会留出 5 个模型条目的余量。
+  const presetModelTurns = options?.presetTurnLimits === false ? undefined : 100
   const upstreamRecovery = options?.upstreamRecovery === true
   const autoProvisionKeys = options?.autoProvisionKeys === true
   const probeToolCapabilities = options?.probeToolCapabilities === true
+  const groupStore = groupCacheStore(magpieDir, baseUrl)
   const turnLimits = createTurnLimitCache(magpieDir)
   const groupRoutes = new Map()
+
+  // 两种登录方式都读缓存，只有显式开启且费用允许时才发探测请求。
+  async function applyToolSupport(models, ua) {
+    const store = await probeCacheStore(magpieDir)
+    await mapWithLimit(models, 4, async ({ entry, key, group }) => {
+      if (isClaudeModel(entry.id)) return
+      const allowProbe = probeToolCapabilities && (!group || group.source !== "dedicated" && Number(group.rate) <= 1)
+      const supported = await toolSupportWithCache(store, baseUrl, key, entry.id, ua, allowProbe)
+      if (typeof supported !== "boolean") return
+      entry.tool_call = supported
+      entry.capabilities.toolcall = supported
+      if (!supported) entry.tag = "曾拒绝工具调用"
+    })
+  }
 
   return {
     config: async (cfg) => {
@@ -1667,14 +1669,13 @@ export const XingchiPlugin = async (input, options) => {
               )
               groupKeys = gk
               primaryGroup = keyGroups[key] ?? 0
-              groupCache = {
+              await writeGroupCache(groupStore, {
                 groups: Object.fromEntries(
                   groups.map((g) => [String(g.id), { name: g.name, rate: g.rate, source: g.source }]),
                 ),
                 models: {},
                 primary: primaryGroup,
-              }
-              await writeGroupCache(groupCache)
+              })
             } catch {
               // 拿不到分组就不分组
             }
@@ -1955,11 +1956,13 @@ export const XingchiPlugin = async (input, options) => {
             let serialized
             let scope
             let modelScope
+            let responsesPost = false
+            let toolScope
             let encode
             let canPack = false
             const packingOptions = async () => {
               const [maxTurns, maxModelTurns] = await Promise.all([turnLimits.get(scope), turnLimits.get(modelScope)])
-              return { historyPacking, maxTurns, maxModelTurns }
+              return { historyPacking, maxTurns, maxModelTurns: maxModelTurns ?? (responsesPost ? presetModelTurns : undefined) }
             }
             if (body != null && !multipart) {
               const sourceBody = body
@@ -2003,6 +2006,11 @@ export const XingchiPlugin = async (input, options) => {
                   if (credential) {
                     scope = turnLimitScope(url, credential, parsed.model)
                     modelScope = turnLimitScope(url, credential, parsed.model, "model")
+                    responsesPost = !!modelScope && credentialAllowed && !claudeRequest && isResponsesPost(input, init, baseUrl)
+                    if (responsesPost && Array.isArray(parsed.tools) &&
+                        parsed.tools.some(tool => tool?.type === "function" || tool?.type === "custom")) {
+                      toolScope = cacheKey(baseUrl, credential, parsed.model)
+                    }
                   }
                 }
               } catch {}
@@ -2054,12 +2062,18 @@ export const XingchiPlugin = async (input, options) => {
               }
               const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
                 headers.get("user-agent") !== DEFAULT_UA
+              const observeFailure = toolScope && !fetched.redirected ? async failure => {
+                if (rejectsToolCalls(failure, fetched.status)) {
+                  await rememberProbe(await probeCacheStore(magpieDir), toolScope, false)
+                }
+              } : undefined
               let inspected
               try {
                 inspected = scope || canFallbackUa || canRecover ? await inspectStreamTurnLimit(fetched,
                   (_limit, feedback) => rememberFeedback(feedback), {
                     peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || canRecover,
                     recovery: canRecover,
+                    onFailure: observeFailure,
                   }) : { response: fetched }
               } catch (error) {
                 // 仅预读阶段抛出的连接错误可恢复；此时还没有向客户端交付输出。
@@ -2090,10 +2104,10 @@ export const XingchiPlugin = async (input, options) => {
                   try { error = JSON.parse(peek) } catch {}
                 }
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
-                const output = error?.response?.output ?? error?.output
-                outputStarted = Array.isArray(output) && output.length > 0 || canRecover && (
-                  typeof error?.output_text === "string" && error.output_text.length > 0 ||
-                  Array.isArray(error?.choices) && error.choices.length > 0)
+                outputStarted = hasResponseOutput(error)
+                if (observeFailure && !outputStarted && !feedback) {
+                  await observeFailure(failure ?? recoveryFailure(error, res.ok ? undefined : "error"))
+                }
               }
               if (canFallbackUa && clientNotAllowed && !outputStarted) {
                 uaRetried = true
@@ -2147,14 +2161,14 @@ export const XingchiPlugin = async (input, options) => {
                 ? savedPrimary
                 : keyGroups[key] ?? 0
               // 先把分组本身放进缓存并落盘：没有面板会话的账号只等这一份。
-              groupCache = {
+              const groupCache = {
                 groups: Object.fromEntries(
                   groups.map((g) => [String(g.id), { name: g.name, rate: g.rate, source: g.source }]),
                 ),
                 models: {},
                 primary,
               }
-              await writeGroupCache(groupCache)
+              await writeGroupCache(groupStore, groupCache)
               const out = {}
               const toolProbes = []
               const modelGroup = new Map()
@@ -2176,7 +2190,7 @@ export const XingchiPlugin = async (input, options) => {
               for (const g of orderedGroups) {
                 const gkey = groupKeys[g.id]
                 if (!gkey) continue
-                const rows = await listModelsForKey(gkey, ua)
+                const rows = await listModelsForKey(baseUrl, gkey, ua)
                 for (const row of rows) {
                   const id = row?.id
                   if (!id || id.startsWith("gpt-image") || Object.hasOwn(out, id)) continue
@@ -2198,29 +2212,19 @@ export const XingchiPlugin = async (input, options) => {
                           tool_call: true,
                           modalities: { input: ["text"] },
                         },
-                    { apiId: entryId, name, rate: g.rate, reasoning: spec !== undefined },
+                    { apiId: entryId, baseUrl, name, rate: g.rate, reasoning: spec !== undefined },
                   )
                   out[entryId] = entry
-                  if (probeToolCapabilities && g.source !== "dedicated" && Number(g.rate) <= 1) {
-                    toolProbes.push({ id, key: gkey, entry })
-                  }
+                  toolProbes.push({ entry, key: gkey, group: g })
                   if (!modelGroup.has(id)) modelGroup.set(id, g.id)
                 }
               }
 
               // 分组信息放进缓存：没有面板会话的账号靠它标出倍率。
-              if (groupCache) {
-                groupCache.models = Object.fromEntries(modelGroup)
-                groupCache.primary = primary
-              }
-              await writeGroupCache(groupCache)
+              await writeGroupCache(groupStore, { ...groupCache, models: Object.fromEntries(modelGroup) })
 
               // 各分组可能连接不同上游，同名模型也必须用各自的 key 探测。
-              await mapWithLimit(toolProbes, 4, async ({ id, key: pkey, entry }) => {
-                const value = await toolSupportWithCache(baseUrl, pkey, id, ua)
-                if (value === null) return
-                setToolSupport(entry, value)
-              })
+              await applyToolSupport(toolProbes, ua)
 
               const modelGroups = Object.fromEntries(modelGroup)
               groupRoutes.set(key, { groupKeys, modelGroups })
@@ -2234,7 +2238,7 @@ export const XingchiPlugin = async (input, options) => {
 
         // 没有面板会话的账号：它只有一把 key，只能用自己那把 key 能服务的模型，
         // 但分组的名字和倍率是站点级的，从缓存里取，名字照样带倍率。
-        const cache = groupCache ?? (await readGroupCache())
+        const cache = await readGroupCache(groupStore)
         let data
         try {
           const res = await fetch(`${baseUrl}/models`, {
@@ -2250,11 +2254,10 @@ export const XingchiPlugin = async (input, options) => {
         }
 
         const out = {}
-        const ids = []
+        const toolProbes = []
         for (const row of data) {
           const id = row?.id
           if (!id || id.startsWith("gpt-image")) continue
-          ids.push(id)
           const spec = MODELS[id] ?? CLAUDE_OPUS_MODELS[id]
           const groupId = cache?.models?.[id] ?? cache?.primary
           const group = groupId ? cache?.groups?.[String(groupId)] : null
@@ -2273,21 +2276,13 @@ export const XingchiPlugin = async (input, options) => {
                   tool_call: true,
                   modalities: { input: ["text"] },
                 },
-            { apiId: id, name, rate: group?.rate, reasoning: spec !== undefined },
+            { apiId: id, baseUrl, name, rate: group?.rate, reasoning: spec !== undefined },
           )
           out[id] = entry
+          toolProbes.push({ entry, key, group })
         }
 
-        // 逐个实测工具调用能力（缓存 6 小时）。探测失败就保持原值。
-        // 探测是真请求，一次最多几个并发，别把网关打出限流。
-        if (probeToolCapabilities) await mapWithLimit(ids, 4, async (id) => {
-          const groupId = cache?.models?.[id] ?? cache?.primary
-          const group = groupId ? cache?.groups?.[String(groupId)] : null
-          if (group && (group.source === "dedicated" || Number(group.rate) > 1)) return
-          const probed = await toolSupportWithCache(baseUrl, key, id, ua)
-          if (probed === null) return
-          setToolSupport(out[id], probed)
-        })
+        await applyToolSupport(toolProbes, ua)
 
         return out
       },
