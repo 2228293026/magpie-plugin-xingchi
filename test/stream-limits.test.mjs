@@ -343,6 +343,54 @@ test("关闭封装时，明确的 HTTP 403 SSE UA 拒绝仍能回退一次", asy
   })
 })
 
+test("SSE 403 只有拒绝文案、没有错误码时仍能回退一次", async () => {
+  const uas = []
+  const denied = event("error", { error: { message: "本站 OpenAI 模型仅支持最新交互式官方编程客户端使用" } })
+  await withFetch((_body, init) => {
+    uas.push(new Headers(init.headers).get("user-agent"))
+    return uas.length === 1 ? response(denied, 403) : response(completed)
+  }, async () => {
+    const loader = await client({ historyPacking: false, userAgent: "claude" })
+    expect(await (await send(loader, 2)).text()).toBe(completed)
+    expect(uas).toHaveLength(2)
+    expect(uas[0]).toStartWith("claude-cli/")
+    expect(uas[1]).toStartWith("opencode/")
+  })
+})
+
+test("SSE 403 明确拒绝无头批处理时不切换客户端身份", async () => {
+  const uas = []
+  const denied = event("error", { error: {
+    code: "client_not_allowed",
+    message: "本站 OpenAI 模型仅支持最新交互式官方编程客户端使用，不支持无头批处理（codex exec / Batch / SDK）",
+  } })
+  await withFetch((_body, init) => {
+    uas.push(new Headers(init.headers).get("user-agent"))
+    return response(denied, 403)
+  }, async () => {
+    const loader = await client({ historyPacking: false, userAgent: "claude" })
+    const result = await send(loader, 2)
+    expect(result.status).toBe(403)
+    expect(await result.text()).toBe(denied)
+    expect(uas).toEqual(["claude-cli/2.1.327 (external, cli)"])
+  })
+})
+
+test("SSE 403 已开始交付输出后不因客户端拒绝重放", async () => {
+  let calls = 0
+  const raw = added + event("error", { error: { code: "client_not_allowed", message: "本站仅支持编程客户端使用" } })
+  await withFetch(() => {
+    calls++
+    return response(raw, 403)
+  }, async () => {
+    const loader = await client({ historyPacking: false, userAgent: "claude" })
+    const result = await send(loader, 2)
+    expect(result.status).toBe(403)
+    expect(await result.text()).toBe(raw)
+    expect(calls).toBe(1)
+  })
+})
+
 test("HTTP 403 JSON 已有模型输出时不因 UA 拒绝重新发送", async () => {
   let calls = 0
   const output = [{ type: "function_call", call_id: "already-produced" }]

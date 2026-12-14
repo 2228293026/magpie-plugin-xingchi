@@ -274,6 +274,8 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.177.4"
   `claude-cli/2.1.327 (external, cli)` 或 Codex CLI 的 `codex_cli_rs/0.177.4`），网关看到的仍是真实客户端；
 - 否则替换成默认的 `opencode/2.5.0`，满足网关要求的最低版本；
 - 若选中的 UA 被网关 403 拒绝（`client_not_allowed`），插件自动用默认 UA 重试一次。
+- 若网关明确说明不支持无头批处理，插件不会换客户端身份重试；需改用其允许的交互式客户端。
+- `gpt-6.3-astra` 是例外：模型请求和工具能力探测固定使用 `codex_cli_rs/0.177.4`，不受入站 UA 或 `userAgent` 覆盖影响；这条路径不会再回退成 OpenCode。
 
 #### 默认 UA 会被单独拉黑
 
@@ -290,6 +292,13 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.177.4"
 所以默认值不能长期钉在一个版本上：`opencode/2.4.5` 被拦后，所有走默认 UA 的模型请求
 都会 403。当前默认值已提到 `opencode/2.5.0`（见 issue #13 的实测定位）。
 自选 `userAgent` 时请挑一个当前实测可用的新版本，不要沿用旧版本号。
+
+#### GPT-6.3 Astra 的客户端身份
+
+网关对 `gpt-6.3-astra` 另有客户端身份校验。同一个请求只把 UA 换为
+`codex_cli_rs/0.177.4` 曾返回 200；插件因此对该模型的普通请求、分组请求和工具探测统一采用这条身份策略，忽略全局 UA 覆盖。模型列表接口没有具体模型 ID，仍使用通用 UA。
+
+在当前本地 Magpie 路由中，仅更换请求方传入的 UA 仍得到 403；让插件按模型设置出站身份后，同一请求返回 200。若网关明确拒绝无头模式或账号环境，插件不会尝试通过冒充其他身份绕过限制。
 
 注意：`insufficient dedicated balance for this group` 也是 403，但那是分组专属额度为 0，
 换 UA 无解，与客户端门禁无关。
@@ -329,7 +338,7 @@ Claude 的 `max` 不套用 GPT 的 `xhigh` 降级规则。
   `loop detected` 最多额外尝试一次，等待至少 10 秒。所有故障恢复退避累计最多 15 秒。
   `loop` 不一定是暂时故障，有限重试不能修复上游路由配置。
 - 遵守 `Retry-After`；若要求等待的时间超过退避预算，交还错误，不提前重试。
-- 客户端取消立即停止；鉴权、余额／额度、上下文超限、内容过滤及永久参数错误不靠恢复重试。
+- 客户端取消立即停止；鉴权、未分配分组的 key、余额／额度（包括专属余额）、模型不可用、上下文超限、内容过滤及永久参数错误不靠恢复重试，即使中间层把错误包装成 503 也一样。
 - 带服务端内置工具、后台模式、Claude、Chat Completions、跨域或非 POST 请求不参与此恢复。
 - 同一失败不会无限重发；重试耗尽后保留最后响应的状态和错误。额外请求可能消耗额度。
   这里的上限是本插件的故障恢复上限，不包含宿主或客户端自己的重试。
@@ -754,7 +763,7 @@ magpie usage --csv --provider xingchi --last 2h
 | `UPSTREAM_REQUEST_FAILED` + `first_response_ms` 很大 | 上游在出首字节前就挂了（常是 503），本轮不计费 | 打开 `upstreamRecovery`（见下）；频繁出现说明上游拥塞，换账号或分组 |
 | `CONNECTION_RESET`、`CLIENT_DISCONNECTED` | 连接被重置 / 客户端自己断开 | v0.5.3 起连接级失败会在响应头之前自动重发一次；客户端断开不重发 |
 | `403` + `insufficient dedicated balance for this group` | 该分组专属额度为 0 | 不是客户端问题，充值或换分组 |
-| `403` + `仅支持最新交互式官方编程客户端` | 客户端身份被拒 | 升到 v0.5.3（默认 UA 已更新）；自选 `userAgent` 不要钉旧版本号 |
+| `403` + `仅支持最新交互式官方编程客户端` | 客户端身份或交互模式被拒 | 普通模型先用真实且受支持的 UA；`gpt-6.3-astra` 已固定使用 Codex 身份。明确提示无头/身份缓存时，需满足网关的交互客户端限制，不能靠改 UA 解决 |
 | `404 MODEL_NOT_SUPPORTED_BY_GROUP`、`502 ACCOUNT_MODEL_UNAVAILABLE` | 清单里有、你这个分组不提供该模型 | 换有该模型的分组，或用别的模型 |
 | 记录里**查不到**这一笔 | 请求没到 Magpie | 问题在客户端或它的网络层 |
 
@@ -775,6 +784,12 @@ magpie plugin options magpie-plugin-xingchi   # 先看现有选项，别覆盖�
 ```
 
 代价是慢请求可能多等一轮（例如上游 100 秒后才给 503），所以默认不替用户做这个决定。
+
+**例外：上游路由死循环默认就会重试。** 上游偶尔把请求在节点池里转回自己，返回
+`loop detected: request looped back from upstream ext-channel#N`。这种故障换一次节点基本就好，
+所以不需要打开 `upstreamRecovery`：插件会在**尚未向客户端交付任何输出**时立即重发，
+退避 200 毫秒、最多两次，既不占用上面那 15 秒预算，也不会让任务无故中断。
+一旦正文、推理或工具调用已经开始交付，就不再重放。
 
 ### 首字节迟迟不来
 

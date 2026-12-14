@@ -1,9 +1,25 @@
 // 只恢复尚未交付给客户端的 GPT Responses 请求，不创建会话或伪造用户消息。
 const TRANSIENT = /upstream(?:[_ ](?:error|unavailable|timeout))|upstream access forbidden|unable to forward upstream|temporar(?:y|ily)|service unavailable|overloaded|bad gateway|gateway timeout/i
-const PERMANENT = /session[_ ]?turn|turn[_ ]?limit|context[_ ]?length|maximum context|invalid[_ ]?(?:request|parameter|argument|model|api[_ ]?key)|authentication|permission|unauthori[sz]ed|insufficient[_ ]?(?:quota|balance)|quota[_ ]?(?:exceeded|exhausted)|billing|content[_ ]?filter|safety|refusal|not supported|client_not_allowed|group[_ ]?(?:deleted|key_unavailable)/i
+const PERMANENT = /session[_ ]?turn|turn[_ ]?limit|context[_ ]?length|maximum context|invalid[_ ]?(?:request|parameter|argument|model|api[_ ]?key)|authentication|permission|unauthori[sz]ed|not assigned to any group|insufficient[_ ]+(?:dedicated[_ ]+)?(?:quota|balance)|quota[_ ]?(?:exceeded|exhausted)|model[_ ]?(?:not[_ ]?found|unavailable|not[_ ]?available|does[_ ]?not[_ ]?exist)|billing|content[_ ]?filter|safety|refusal|not[_ ]?supported|client_not_allowed|group[_ ]?(?:deleted|key_unavailable)/i
+const MODEL_UNAVAILABLE = /model(?:[_ ]+is)?[_ ]*(?:not[_ ]?found|unavailable|not[_ ]?available|does[_ ]?not[_ ]?exist)|model\s+[^:\n]{1,120}\s+(?:is|was\s+)?(?:not\s+available|unavailable|not\s+found|not\s+supported|does\s+not\s+exist)/i
 const LOOP = /loop[_ ]?detected|request[_ ]?loop|looped back/i
 const CONNECTION = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"])
 const MAX_ERROR_BYTES = 64 * 1024
+const CLIENT_REJECTION = /client_not_allowed|仅支持最新交互式官方编程客户端|编程客户端使用|missing_engine_fingerprint|codex_cli_only/i
+const NON_INTERACTIVE_CLIENT_REJECTION = /无头批处理|headless(?:[\s-]+(?:batch|execution|mode))|(?:batch|non[- ]interactive)[\s-]+(?:processing|mode|execution)|codex[\s_-]+(?:exec|batch|sdk)/i
+
+function asText(value) {
+  if (typeof value === "string") return value
+  try { return JSON.stringify(value) ?? "" } catch { return "" }
+}
+
+export function isClientRejection(value) {
+  return CLIENT_REJECTION.test(asText(value))
+}
+
+export function isNonInteractiveClientRejection(value) {
+  return NON_INTERACTIVE_CLIENT_REJECTION.test(asText(value))
+}
 
 export function isResponsesPost(input, init, baseUrl) {
   try {
@@ -71,7 +87,7 @@ export function recoveryKind(failure) {
   if (!failure || rejectsToolCalls(failure)) return undefined
   const text = [failure.code, failure.type, failure.message].filter(Boolean).join(" ")
   // 永久错误优先，不能因为 status=503 或附带 upstream_error 就重试。
-  if (PERMANENT.test(text)) return undefined
+  if (PERMANENT.test(text) || MODEL_UNAVAILABLE.test(text)) return undefined
   if ([401, 402, 403, 404, 422].includes(failure.status)) {
     return failure.status === 403 && /upstream access forbidden/i.test(text) ? "transient" : undefined
   }
@@ -87,11 +103,20 @@ export function recoveryTransportFailure(error) {
   return CONNECTION.has(code) ? { code: "upstream_unavailable", message: code } : undefined
 }
 
+// 上游把请求在节点池里转回了自己（loop detected），换一次就能命中正常节点，
+// 所以用毫秒级退避立即重发，既不值得等 10 秒，也不该占用 15 秒的总退避预算。
+export const LOOP_RETRY_DELAY_MS = 200
+export const LOOP_RETRY_ATTEMPTS = 2
+
 export function recoveryPlan(failure, state, retryAfter, now = Date.now()) {
-  if (state.attempts >= 2) return undefined
   const kind = recoveryKind(failure)
-  if (!kind || kind === "loop" && state.loopRetried) return undefined
-  let delay = kind === "loop" ? 10000 : [2000, 5000][state.attempts]
+  if (!kind) return undefined
+  if (kind === "loop") {
+    const used = Number.isSafeInteger(state.loopAttempts) ? state.loopAttempts : 0
+    return used < LOOP_RETRY_ATTEMPTS ? { delay: LOOP_RETRY_DELAY_MS, loop: true } : undefined
+  }
+  if (state.attempts >= 2) return undefined
+  let delay = [2000, 5000][state.attempts]
   if (retryAfter != null && String(retryAfter).trim()) {
     const value = String(retryAfter).trim()
     const seconds = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : NaN
@@ -121,9 +146,8 @@ export function waitForRecovery(ms, signal) {
   })
 }
 
-// 有界读取错误正文：undefined 表示未能完整读取，null 表示不是 JSON（如 502 HTML）。
-// 不完整的正文不作恢复判定；原响应始终能完整读取。
-export async function readRecoveryJSON(response, signal) {
+// 有界读取错误正文；undefined 表示未能完整读取。
+export async function readRecoveryText(response, signal) {
   signal?.throwIfAborted()
   const reader = response.clone().body?.getReader()
   if (!reader) return undefined
@@ -144,7 +168,7 @@ export async function readRecoveryJSON(response, signal) {
       if (!chunk) return undefined
       if (chunk.done) {
         text += decoder.decode()
-        try { return JSON.parse(text) } catch { return null }
+        return text
       }
       bytes += chunk.value.byteLength
       if (bytes > MAX_ERROR_BYTES) return undefined
@@ -158,4 +182,10 @@ export async function readRecoveryJSON(response, signal) {
     // tee 的一侧取消可能等待另一侧，不能 await，否则会卡住原响应。
     reader.cancel().catch(() => {})
   }
+}
+
+export async function readRecoveryJSON(response, signal) {
+  const text = await readRecoveryText(response, signal)
+  if (text === undefined) return undefined
+  try { return JSON.parse(text) } catch { return null }
 }

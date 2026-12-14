@@ -39,6 +39,18 @@ test("默认关闭：原始 SSE 故障逐字转发，只请求一次", async () 
   })
 })
 
+test("默认关闭时，上游路由死循环也会立即重试并恢复正常", async () => {
+  await run({}, n => n < 3
+    ? Response.json({ error: {
+        type: "upstream_error",
+        message: "loop detected: request looped back from upstream ext-channel#26",
+      } }, { status: 400 })
+    : Response.json({ status: "completed", output: [] }), async ({ send, calls }) => {
+    expect((await send()).status).toBe(200)
+    expect(calls()).toBe(3)
+  })
+})
+
 test("显式开启：开头失败恢复，但不增加用户消息或改变请求体", async () => {
   await run({ upstreamRecovery: true }, n => sse(n === 1 ? created + failed : done), async ({ send, calls, sent }) => {
     expect(await (await send()).text()).toBe(done)
@@ -57,10 +69,10 @@ test("持续临时错误最多三次请求，最终错误与状态不丢失", as
   })
 })
 
-test("loop detected 只额外尝试一次，不在插件里无限循环", async () => {
+test("loop detected 立即重试两次，不在插件里无限循环", async () => {
   await run({ upstreamRecovery: true }, () => Response.json({ error: { type: "upstream_error", message: "loop detected: request looped back" } }, { status: 502 }), async ({ send, calls }) => {
     expect((await (await send()).json()).error.message).toContain("loop detected")
-    expect(calls()).toBe(2)
+    expect(calls()).toBe(3)
   })
 })
 
@@ -88,6 +100,25 @@ test("已完成响应、鉴权/额度/上下文错误、Retry-After 过长不重
   ]) {
     await run({ upstreamRecovery: true }, () => Response.json(payload, { status, headers }), async ({ send, calls }) => {
       expect((await send()).status).toBe(status)
+      expect(calls()).toBe(1)
+    })
+  }
+})
+
+test("包装成 503 的分组权限、专属余额和模型缺失错误不重试", async () => {
+  for (const message of [
+    "API Key is not assigned to any group and cannot be used",
+    "insufficient dedicated balance for this group",
+    "model_not_found",
+    "MODEL_NOT_SUPPORTED_BY_GROUP",
+    "The model gpt-6.3-astra is not available",
+    "model is unavailable",
+  ]) {
+    await run({ upstreamRecovery: true }, () => Response.json({ error: {
+      type: "upstream_error", message,
+    } }, { status: 503 }), async ({ send, calls }) => {
+      const result = await send()
+      expect(result.status).toBe(503)
       expect(calls()).toBe(1)
     })
   }
@@ -234,11 +265,11 @@ test("退避期间手动停止立即终止，不发下一次请求", async () =>
   })
 })
 
-test("混合临时错误和 loop 共享总重试计数，不嵌套放大", async () => {
+test("混合临时错误和 loop 各自计数，不嵌套放大", async () => {
   await run({ upstreamRecovery: true }, n => Response.json({ error: {
     type: "upstream_error", message: n === 1 ? "temporary" : "loop detected: request looped back",
   } }, { status: 502 }), async ({ send, calls }) => {
     expect((await (await send()).json()).error.message).toContain("loop detected")
-    expect(calls()).toBe(3)
+    expect(calls()).toBe(4)
   })
 })

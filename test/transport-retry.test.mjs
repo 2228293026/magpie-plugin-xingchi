@@ -135,7 +135,9 @@ test("网关统一的中文客户端拒绝仍会换身份重试一次", async ()
     }, { status: 403 })
   }, async () => {
     const client = await loader({ userAgent: "codex_cli_rs/0.177.4" })
-    const response = await send(client)
+    const response = await send(client, {
+      body: JSON.stringify({ model: "gpt-6.1-sol", input: "ping", max_output_tokens: 16 }),
+    })
     expect(response.status).toBe(403)
     expect(seen).toHaveLength(2)
     expect(seen[1]).not.toBe("codex_cli_rs/0.177.4")

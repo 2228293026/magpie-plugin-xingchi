@@ -79,6 +79,94 @@ test("Responses 请求保留 Codex CLI UA 发往星驰", async () => {
   }
 })
 
+test.each([
+  ["默认客户端身份", {}, "gpt-6.3-astra", {}],
+  ["显式客户端身份", { userAgent: "claude" }, "gpt-6.3-astra", {}],
+  ["分组模型身份与分组 key", {}, "gpt-6.3-astra-g4", { metadata: { groupKeys: { 4: "group-key" } } }],
+])("GPT-6.3 Astra 请求使用实测 Codex 身份：%s", async (_name, options, model, metadata) => {
+  const original = globalThis.fetch
+  const sent = []
+  try {
+    globalThis.fetch = async (_input, init) => {
+      sent.push({
+        userAgent: new Headers(init.headers).get("user-agent"),
+        authorization: new Headers(init.headers).get("authorization"),
+        model: JSON.parse(init.body).model,
+      })
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await XingchiPlugin({}, options)
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "primary-key", ...metadata }))
+    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, input: "ping" }),
+    })
+
+    expect(response.status).toBe(200)
+    expect(sent).toEqual([{
+      userAgent: "codex_cli_rs/0.177.4",
+      authorization: `Bearer ${metadata.metadata ? "group-key" : "primary-key"}`,
+      model: "gpt-6.3-astra",
+    }])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("明确拒绝无头批处理时不伪装成其他客户端重试", async () => {
+  const original = globalThis.fetch
+  const sent = []
+  const rejection = { error: {
+    code: "client_not_allowed",
+    message: "本站 OpenAI 模型仅支持最新交互式官方编程客户端使用，不支持无头批处理",
+  } }
+  try {
+    globalThis.fetch = async (_input, init) => {
+      sent.push(new Headers(init.headers).get("user-agent"))
+      return Response.json(rejection, { status: 403 })
+    }
+    const plugin = await XingchiPlugin({}, {})
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "ping" }),
+    })
+
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual(rejection)
+    expect(sent).toEqual(["codex_cli_rs/0.177.4"])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("GPT-6.3 Astra 的 Codex 身份被拒时不降级成 OpenCode", async () => {
+  const original = globalThis.fetch
+  const sent = []
+  const rejection = { error: { code: "client_not_allowed", message: "client_not_allowed" } }
+  try {
+    globalThis.fetch = async (_input, init) => {
+      sent.push(new Headers(init.headers).get("user-agent"))
+      return Response.json(rejection, { status: 403 })
+    }
+    const plugin = await XingchiPlugin({}, { userAgent: "omp" })
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "ping" }),
+    })
+
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual(rejection)
+    expect(sent).toEqual(["codex_cli_rs/0.177.4"])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
 test("GPT-6.3 Astra 暴露 persistent 和 Codex Fast 服务档位", async () => {
   const plugin = await XingchiPlugin({ client: {} }, {})
   const config = {}
@@ -284,6 +372,22 @@ test("探测把各种网关回答归类", async () => {
       throw new Error("boom")
     }
     expect(await probeToolSupport("https://x/v1", "k", "m", "omp/1")).toBe(null)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("GPT-6.3 Astra 工具探测使用与模型请求相同的 Codex 身份", async () => {
+  const original = globalThis.fetch
+  const sent = []
+  try {
+    globalThis.fetch = async (_input, init) => {
+      sent.push({ userAgent: new Headers(init.headers).get("user-agent"), model: JSON.parse(init.body).model })
+      return Response.json({ output: [{ type: "function_call", name: "probe_tool" }] })
+    }
+
+    expect(await probeToolSupport("https://api.xingchiapi.com/v1", "key", "gpt-6.3-astra", "opencode/2.5.0")).toBe(true)
+    expect(sent).toEqual([{ userAgent: "codex_cli_rs/0.177.4", model: "gpt-6.3-astra" }])
   } finally {
     globalThis.fetch = original
   }

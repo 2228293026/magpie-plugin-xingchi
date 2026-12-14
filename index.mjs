@@ -31,8 +31,9 @@ import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
 import {
-  hasResponseOutput, isResponsesPost, rejectsToolCalls, recoveryFailure, recoveryPlan,
-  recoveryRequestAllowed, recoveryTransportFailure, readRecoveryJSON, waitForRecovery,
+  hasResponseOutput, isClientRejection, isNonInteractiveClientRejection, isResponsesPost,
+  rejectsToolCalls, recoveryFailure, recoveryKind, recoveryPlan,
+  recoveryRequestAllowed, recoveryTransportFailure, readRecoveryText, waitForRecovery,
 } from "./recovery.mjs"
 
 const PROVIDER = "xingchi"
@@ -67,6 +68,7 @@ const ALLOWED_UA_TOKENS = new Set([
 // 星驰当前要求的 >= 2.0；其余预设可通过 options.userAgent 显式选择。
 const UA_PRESETS = {
   opencode: "opencode/2.5.0",
+  deepseek: "deepseek-harness/0.4.4",
   claude: "claude-cli/2.1.327 (external, cli)",
   cline: "Cline/3.0.74",
   cursor: "Cursor/1.0.3",
@@ -78,6 +80,8 @@ const UA_PRESETS = {
 
 const DEFAULT_UA_KEY = "opencode"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
+const CODEX_UA = "codex_cli_rs/0.177.4"
+const CODEX_CLIENT_MODELS = new Set(["gpt-6.3-astra"])
 
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
 // context/output 取上游模型目录（https://models.dev/api.json，2026-11-20）中的总上下文/输出值。
@@ -674,20 +678,13 @@ function pickUserAgent(current, override) {
   return DEFAULT_UA
 }
 
-// 站点把「身份不匹配 / 版本不可识别 / 缺引擎指纹」统一成一句中文，正文里不再有
-// client_not_allowed，只认那个字段会漏掉该换身份重试的情况。
-const CLIENT_REJECTION_MARKERS = [
-  "client_not_allowed",
-  "仅支持最新交互式官方编程客户端",
-  "编程客户端使用",
-  "missing_engine_fingerprint",
-  "codex_cli_only",
-]
+function requiresCodexClient(model) {
+  const id = String(model ?? "").trim().replace(/^xingchi\//i, "").replace(GROUP_MARK, "").toLowerCase()
+  return CODEX_CLIENT_MODELS.has(id)
+}
 
-function looksLikeClientRejection(text) {
-  const value = String(text ?? "")
-  if (!value) return false
-  return CLIENT_REJECTION_MARKERS.some((marker) => value.includes(marker))
+function requestUserAgent(model, current, override) {
+  return requiresCodexClient(model) ? CODEX_UA : pickUserAgent(current, override)
 }
 
 // 插件的 fetch 是宿主 RPC 转发，连接级失败会被折成一句 reqwest 措辞
@@ -853,7 +850,7 @@ async function probeToolSupport(baseUrl, key, model, ua) {
       headers: {
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
-        "user-agent": ua,
+        "user-agent": requestUserAgent(model, ua),
       },
       body: JSON.stringify({
         model,
@@ -1567,6 +1564,10 @@ export const _internal = {
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
+  CODEX_UA,
+  CODEX_CLIENT_MODELS,
+  requiresCodexClient,
+  requestUserAgent,
 }
 
 export const XingchiPlugin = async (input, options) => {
@@ -1984,6 +1985,7 @@ export const XingchiPlugin = async (input, options) => {
             }
 
             let claudeRequest = false
+            let requestModel
             const multipart = headers.get("content-type")?.includes("multipart")
             let body = init?.body
             if (body == null && !multipart && input instanceof Request && input.body) {
@@ -2040,6 +2042,7 @@ export const XingchiPlugin = async (input, options) => {
                 : value => value === text ? sourceBody : new TextEncoder().encode(value)
               try {
                 const parsed = JSON.parse(originalText)
+                requestModel = typeof parsed?.model === "string" ? parsed.model : undefined
                 claudeRequest = isClaudeModel(parsed?.model)
                 if (parsed && typeof parsed === "object" && "input" in parsed) {
                   canPack = Array.isArray(parsed.input) && (parsed.input.filter(item => item?.role === "user").length > 1 ||
@@ -2061,21 +2064,26 @@ export const XingchiPlugin = async (input, options) => {
               body = encode(serialized)
               replayable = true
             }
-            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
+            if (!claudeRequest) headers.set("user-agent", requestUserAgent(requestModel, headers.get("user-agent"), userAgent))
             // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
             const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
 
-            const canRecover = upstreamRecovery && replayable && credentialAllowed &&
+            // 上游路由死循环（loop detected）是节点池的瞬时故障，立即重发基本就能命中正常节点，
+            // 所以不必等用户打开 upstreamRecovery，也不占用那 15 秒退避预算。
+            const recoverable = replayable && credentialAllowed &&
               recoveryRequestAllowed(input, init, baseUrl, serialized)
+            const canRecover = upstreamRecovery && recoverable
+            const canRetryLoop = recoverable
             const signal = init?.signal ?? input?.signal
-            const recoveryState = { attempts: 0, loopRetried: false, waitedMs: 0 }
+            const recoveryState = { attempts: 0, loopAttempts: 0, waitedMs: 0 }
             const recover = async (failure, response) => {
-              if (!canRecover) return false
+              const loop = recoveryKind(failure) === "loop"
+              if (loop ? !canRetryLoop : !canRecover) return false
               signal?.throwIfAborted()
               const plan = recoveryPlan(failure, recoveryState, response?.headers.get("retry-after"))
               if (!plan) return false
-              recoveryState.attempts++
-              recoveryState.loopRetried ||= plan.loop
+              if (plan.loop) recoveryState.loopAttempts++
+              else recoveryState.attempts++
               recoveryState.waitedMs += plan.delay
               if (response?.body) await response.body.cancel().catch(() => {})
               await waitForRecovery(plan.delay, signal)
@@ -2113,7 +2121,7 @@ export const XingchiPlugin = async (input, options) => {
                 }
                 throw error
               }
-              const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
+              const canFallbackUa = !claudeRequest && !requiresCodexClient(requestModel) && fetched.status === 403 && replayable && !uaRetried &&
                 headers.get("user-agent") !== DEFAULT_UA
               const observeFailure = toolScope && !fetched.redirected ? async failure => {
                 if (rejectsToolCalls(failure, fetched.status)) {
@@ -2122,10 +2130,10 @@ export const XingchiPlugin = async (input, options) => {
               } : undefined
               let inspected
               try {
-                inspected = scope || canFallbackUa || canRecover ? await inspectStreamTurnLimit(fetched,
+                inspected = scope || canFallbackUa || canRecover || canRetryLoop ? await inspectStreamTurnLimit(fetched,
                   (_limit, feedback) => rememberFeedback(feedback), {
-                    peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || canRecover,
-                    recovery: canRecover,
+                    peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || canRecover || canRetryLoop,
+                    recovery: canRecover || canRetryLoop,
                     onFailure: observeFailure,
                   }) : { response: fetched }
               } catch (error) {
@@ -2135,7 +2143,9 @@ export const XingchiPlugin = async (input, options) => {
               }
               const res = inspected.response
               let feedback = inspected.feedback
-              let clientNotAllowed = inspected.errorCode === "client_not_allowed"
+              let clientNotAllowed = inspected.errorCode === "client_not_allowed" || isClientRejection(inspected.failure)
+              let nonInteractiveClientRejected = isNonInteractiveClientRejection(inspected.failure)
+              let incompleteError = false
               let outputStarted = false
               let failure = inspected.failure
               if (replayable && feedback === undefined &&
@@ -2143,19 +2153,28 @@ export const XingchiPlugin = async (input, options) => {
                   (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
                 let error
                 if (canRecover) {
-                  error = await readRecoveryJSON(res, signal)
-                  clientNotAllowed ||= recoveryFailure(error)?.code === "client_not_allowed"
-                  if (error !== undefined) clientNotAllowed ||= looksLikeClientRejection(JSON.stringify(error))
-                  // 无法完整读取/解析的正文不作故障恢复判定；成功响应永远不重试。
-                  if (error !== undefined && error?.status !== "completed" && error?.response?.status !== "completed") {
-                    failure = recoveryFailure(error, res.ok ? undefined : "error")
-                    if (failure || !res.ok) failure = { ...failure, status: failure?.status ?? res.status }
+                  const errorText = await readRecoveryText(res, signal)
+                  if (errorText === undefined) {
+                    incompleteError = true
+                  } else {
+                    clientNotAllowed ||= isClientRejection(errorText)
+                    nonInteractiveClientRejected ||= isNonInteractiveClientRejection(errorText)
+                    try { error = JSON.parse(errorText) } catch { error = null }
+                    clientNotAllowed ||= isClientRejection(error)
+                    nonInteractiveClientRejected ||= isNonInteractiveClientRejection(error)
+                    if (error !== undefined && error?.status !== "completed" && error?.response?.status !== "completed") {
+                      failure = recoveryFailure(error, res.ok ? undefined : "error")
+                      if (failure || !res.ok) failure = { ...failure, status: failure?.status ?? res.status }
+                    }
                   }
                 } else {
                   const peek = await res.clone().text()
-                  // 两种网关拒绝各重试一次；默认不重试普通上游失败。
-                  clientNotAllowed ||= looksLikeClientRejection(peek)
+                  clientNotAllowed ||= isClientRejection(peek)
+                  nonInteractiveClientRejected ||= isNonInteractiveClientRejection(peek)
                   try { error = JSON.parse(peek) } catch {}
+                  // 路由死循环在 upstreamRecovery 关闭时也要能识别出来。
+                  failure = recoveryFailure(error, res.ok ? undefined : "error")
+                  if (failure || !res.ok) failure = { ...failure, status: failure?.status ?? res.status }
                 }
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
                 outputStarted = hasResponseOutput(error)
@@ -2163,7 +2182,7 @@ export const XingchiPlugin = async (input, options) => {
                   await observeFailure(failure ?? recoveryFailure(error, res.ok ? undefined : "error"))
                 }
               }
-              if (canFallbackUa && clientNotAllowed && !outputStarted) {
+              if (canFallbackUa && clientNotAllowed && !nonInteractiveClientRejected && !outputStarted && !incompleteError) {
                 uaRetried = true
                 headers.set("user-agent", DEFAULT_UA)
                 if (res.body) await res.body.cancel().catch(() => {})
@@ -2187,7 +2206,7 @@ export const XingchiPlugin = async (input, options) => {
                   }
                 }
               }
-              if (canRecover && feedback === undefined && !outputStarted && failure &&
+              if ((canRecover || canRetryLoop) && feedback === undefined && !outputStarted && !incompleteError && failure &&
                   await recover({ ...failure, status: failure.status ?? res.status }, res)) continue
               return res
             }
