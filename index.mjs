@@ -845,6 +845,30 @@ function looksLikeClientRejection(text) {
   return CLIENT_REJECTION_MARKERS.some((marker) => value.includes(marker.toLowerCase()))
 }
 
+// 插件里的 fetch 是宿主 RPC 转发，连接级失败会被折成一句 reqwest 措辞
+// （error sending request → connection error → connection reset）回给脚本，
+// error.code 不一定落在 CONNECTION 集合里，所以正文也认一遍。
+// 这类失败发生在响应头之前，客户端一个字节都没收到，重发是安全的。
+const TRANSPORT_FAILURE_MARKERS = [
+  "connection reset",
+  "connection closed",
+  "connection error",
+  "socket hang up",
+  "broken pipe",
+  "econnreset",
+  "econnaborted",
+  "sendrequest",
+]
+
+function transportFailure(error) {
+  if (["AbortError", "TimeoutError"].includes(error?.name)) return undefined
+  const known = recoveryTransportFailure(error)
+  if (known) return known
+  const text = `${error?.cause?.code ?? ""} ${error?.code ?? ""} ${error?.message ?? ""}`.toLowerCase()
+  if (!TRANSPORT_FAILURE_MARKERS.some((marker) => text.includes(marker))) return undefined
+  return { code: "upstream_unavailable", message: text.trim().slice(0, 160) }
+}
+
 // 出站身份写入口：UA 与指纹一起写，保证两者自洽。
 // force=true 时覆盖已有身份头（换身份重试时用，否则旧 originator 会和新 UA 错配）；
 // 平时真客户端自带的指纹比我们编的可信，一律不覆盖。
@@ -2229,6 +2253,7 @@ export const XingchiPlugin = async (input, options) => {
               return true
             }
             let uaRetried = false
+            let transportRetried = false
             let turnRetried = false
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
@@ -2247,7 +2272,16 @@ export const XingchiPlugin = async (input, options) => {
                 if (canRecover) signal?.throwIfAborted()
                 fetched = await fetch(input, { ...init, headers, body, redirect })
               } catch (error) {
-                if (await recover(recoveryTransportFailure(error))) continue
+                const failure = transportFailure(error)
+                if (await recover(failure)) continue
+                // upstreamRecovery 关着时也给连接级失败一次机会：响应头之前就断了，
+                // 上游通常还没开始生成，重发不会重复计费；只补一次，不放大问题。
+                if (failure && !transportRetried && replayable && credentialAllowed &&
+                    recoveryRequestAllowed(input, init, baseUrl, serialized) && !signal?.aborted) {
+                  transportRetried = true
+                  await waitForRecovery(1200, signal)
+                  continue
+                }
                 throw error
               }
               // 站点不再回 client_not_allowed，403 只给一句统一中文，所以先按正文判定
