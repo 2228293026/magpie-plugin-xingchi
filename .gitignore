@@ -9,3 +9,9 @@ node_modules/
 /xingchi-groups.json
 /xingchi-turn-limits.json
 /xingchi-turn-limits.json.*.tmp
+
+# Local scratch files and investigation notes (not part of the plugin)
+/.deja/
+/.planning/
+/.json
+/.txt
