@@ -773,6 +773,19 @@ magpie plugin options magpie-plugin-xingchi   # 先看现有选项，别覆盖�
 
 代价是慢请求可能多等一轮（例如上游 100 秒后才给 503），所以默认不替用户做这个决定。
 
+### 首字节迟迟不来
+
+`upstreamRecovery` 只能在失败**已经返回**之后补救，救不了「上游一直不吐字」。这类停顿
+交给 magpie 自己换账号更快（插件不控制账号选择）：
+
+```sh
+magpie provider first-token xingchi 30    # 30 秒没出首字节就换下一个账号/密钥
+magpie provider first-token xingchi       # 看当前值；off 表示一直等
+```
+
+配合 `upstreamRecovery` 一起用覆盖两种情形：**不出字**（首字节超时换账号）与
+**出错误**（5xx 有界重试）。
+
 ### 确认缓存是否真的生效
 
 同一会话连续几轮的 `cache_read_tokens` 应该**随上下文增长**，而不是固定不变或恒为 0：
