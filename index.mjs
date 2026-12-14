@@ -2,12 +2,17 @@
 //
 // 三个网关特性必须在这里处理：
 //
-// 1) UA 客户端白名单：星驰会按 User-Agent 判断编程客户端，并对部分客户端检查最低版本。
-//    当前网关提示要求 OpenCode >= 2.0.0、Codex CLI >= 0.150。Codex 的请求 UA
-//    使用 codex_cli_rs/<版本>，必须保留这个 token，不能回退成旧版 OpenCode。
-//    Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝。
-//    所以每次请求都要显式带一个放行的客户端 token；上游 agent 自带的 UA
-//    若已在名单里就保留，否则换成 UA_PRESETS 里的默认项。
+// 1) 客户端身份：星驰对 OpenAI 模型按「身份 + 版本 + 引擎指纹」三因子 AND 判定，
+//    缺一项就 403，且所有拒绝原因被统一成一句中文，看不出挂在哪一关。按上游
+//    sub2api 的判定顺序：
+//      a) 身份：UA 首段命中官方客户端家族、originator 命中官方集合，或命中站点白名单
+//         （originator + ua_contains 双因子）；
+//      b) 版本：官方身份必须能从 UA 解析出 X.Y.Z 并落在站点区间内
+//         （Codex CLI >= 0.150，OpenCode >= 2.0）；
+//      c) 引擎指纹：请求头至少带一个 x-codex-*，否则 missing_engine_fingerprint。
+//    所以出站按 Codex 身份走：UA 首段与 originator 严格配对（上游按「首段 ===
+//    originator」校验，错配一律 404），并补齐 x-codex-* 指纹头。站点明确拒绝
+//    无头批处理（codex exec / Batch / SDK），codex_exec/、codex_sdk_ts/ 永不使用。
 //
 // 2) 协议：网关不支持 Responses 的 store / previous_response_id 链式
 //    （previous_response_id is not available for this user），并且会把
@@ -20,6 +25,7 @@
 //    JWT 鉴权（不是 API key）。面板登录本身被 Cloudflare Turnstile 守着，
 //    无法程序化登录，只能由用户从浏览器里复制令牌过来（见下面的「网页令牌」）。
 
+import { readFileSync } from "node:fs"
 import { readFile, writeFile, rename, rm, mkdir } from "node:fs/promises"
 import { createHash, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
@@ -46,6 +52,13 @@ const ALLOWED_UA_TOKENS = new Set([
   "claude-cli",
   "claude-code",
   "codex_cli_rs",
+  "codex-tui",
+  "codex_vscode",
+  "codex_vscode_copilot",
+  "codex_app",
+  "codex_chatgpt_desktop",
+  "codex_atlas",
+  "codex desktop",
   "opencode",
   "omp",
   "pi",
@@ -63,9 +76,38 @@ const ALLOWED_UA_TOKENS = new Set([
   "roo-code",
 ])
 
-// User-Agent 预设使用客户端真实的 token 和版本格式。OpenCode 默认版本须符合
-// 星驰当前要求的 >= 2.0；其余预设可通过 options.userAgent 显式选择。
+// ---- 客户端身份：Codex 引擎指纹 -----------------------------------------
+//
+// 星驰的 OpenAI 门是三因子 AND（身份 + 版本 + 引擎指纹），缺一项就 403，
+// 且所有拒绝文案被统一成一句中文，看不出挂在哪一关。上游 sub2api 的顺序是：
+//   身份命中 → 官方候选必须解析出可识别且在区间内的版本 → 必须有 x-codex-* 头。
+// 所以出站统一按 Codex CLI 身份走，并把 UA 首段与 originator 写一致。
+const CODEX_ENGINE_VERSION = "0.177.4"
+const CODEX_ORIGINATOR = "codex_cli_rs"
+const CODEX_UA = `${CODEX_ORIGINATOR}/${CODEX_ENGINE_VERSION} (Windows 10.0.26300; x86_64) unknown`
+// 备用身份：仍属官方家族、仍带指纹，只在 403 时换个 UA 首段再试一次。
+const CODEX_FALLBACK_UA = `codex-tui/${CODEX_ENGINE_VERSION} (Windows 10.0.26300; x86_64) unknown`
+
+// 官方客户端 UA 前缀（逐字量，全部含下划线或连字符）。
+const CODEX_UA_PREFIXES = [
+  "codex_cli_rs/",
+  "codex-tui/",
+  "codex_vscode/",
+  "codex_vscode_copilot/",
+  "codex_app/",
+  "codex_chatgpt_desktop/",
+  "codex_atlas/",
+  "codex_exec/",
+  "codex_sdk_ts/",
+]
+
+// 站点黑名单里的无头/批处理身份：不主动伪造，收到也不透传。
+const CODEX_HEADLESS_PREFIXES = ["codex_exec/", "codex_sdk_ts/"]
+
+// User-Agent 预设使用客户端真实的 token 和版本格式。默认走 Codex 身份，
+// 因为它是当前唯一能同时满足「身份 + 版本 + 指纹」三关的路径。
 const UA_PRESETS = {
+  codex: CODEX_UA,
   opencode: "opencode/2.4.5",
   claude: "claude-cli/2.1.327 (external, cli)",
   cline: "Cline/3.0.74",
@@ -76,7 +118,7 @@ const UA_PRESETS = {
   roo: "Roo-Code/3.0.0",
 }
 
-const DEFAULT_UA_KEY = "opencode"
+const DEFAULT_UA_KEY = "codex"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
 
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
@@ -667,11 +709,151 @@ function resolveUserAgent(option) {
   return uaToken(option) ? String(option) : null
 }
 
+// 站点按客户端给的版本门槛（低于门槛的透传 UA 会被判旧版直接拒），
+// 所以低于门槛的 UA 一律换成本插件的默认 Codex 身份。
+const UA_MIN_VERSIONS = {
+  opencode: [2, 0, 0],
+  codex_cli_rs: [0, 150, 0],
+}
+
+// 这些客户端的 UA 只适用于自家协议：拿它去请求 OpenAI 线上模型会被判
+// 「Claude Code 跨协议调用」并拒绝，所以 OpenAI 线上永不透传。
+const OPENAI_WIRE_DENIED_UA_TOKENS = new Set(["claude-cli", "claude-code"])
+
+function uaVersion(ua) {
+  if (!ua) return null
+  const slash = ua.indexOf("/")
+  if (slash <= 0) return null
+  const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(ua.slice(slash + 1).trim())
+  if (!match) return null
+  return [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)]
+}
+
+function versionAtLeast(version, minimum) {
+  for (let i = 0; i < 3; i++) {
+    const a = version[i] ?? 0
+    const b = minimum[i] ?? 0
+    if (a !== b) return a > b
+  }
+  return true
+}
+
+function uaPassesVersionGate(token, ua) {
+  const minimum = UA_MIN_VERSIONS[token]
+  if (!minimum) return true
+  const version = uaVersion(ua)
+  // 解析不出版本的一律不透传：站点那边会判「版本无法识别」。
+  if (!version) return false
+  return versionAtLeast(version, minimum)
+}
+
 function pickUserAgent(current, override) {
   if (override && uaToken(override)) return override
   const token = uaToken(current)
-  if (token && ALLOWED_UA_TOKENS.has(token)) return current
-  return DEFAULT_UA
+  if (!token) return DEFAULT_UA
+  if (!ALLOWED_UA_TOKENS.has(token)) return DEFAULT_UA
+  // 无头批处理身份（codex exec / SDK）在站点黑名单里，直接换掉。
+  if (isCodexHeadlessUa(current)) return DEFAULT_UA
+  // 协议专用身份：只走自家端点，OpenAI 线上换掉。
+  if (OPENAI_WIRE_DENIED_UA_TOKENS.has(token)) return DEFAULT_UA
+  if (!uaPassesVersionGate(token, current)) return DEFAULT_UA
+  return current
+}
+
+function isCodexFamilyUa(ua) {
+  const value = String(ua ?? "").trim().toLowerCase()
+  if (!value) return false
+  // `Codex ` 家族（Codex Desktop 等）保留尾随空格，避免退化成裸 codex。
+  if (value.startsWith("codex ")) return true
+  return CODEX_UA_PREFIXES.some((prefix) => value.startsWith(prefix))
+}
+
+function isCodexHeadlessUa(ua) {
+  const value = String(ua ?? "").trim().toLowerCase()
+  if (!value) return false
+  return CODEX_HEADLESS_PREFIXES.some((prefix) => value.startsWith(prefix))
+}
+
+// UA 首段就是 originator：codex-rs 把 clientInfo.name 逐字写进 UA 第一段，
+// 上游按「首段 === originator」校验，错配直接 404。
+function codexOriginatorOf(ua) {
+  const value = String(ua ?? "").trim()
+  const slash = value.indexOf("/")
+  if (slash <= 0) return CODEX_ORIGINATOR
+  return value.slice(0, slash).trim() || CODEX_ORIGINATOR
+}
+
+function readCodexInstallationId() {
+  const fromEnv = process.env.XINGCHI_CODEX_INSTALLATION_ID || process.env.CODEX_INSTALLATION_ID
+  if (fromEnv && fromEnv.trim()) return fromEnv.trim()
+  try {
+    const home = process.env.USERPROFILE || process.env.HOME
+    if (home) {
+      const text = readFileSync(joinPath(home, ".codex", "installation_id"), "utf8").trim()
+      if (text) return text
+    }
+  } catch {}
+  return randomUUID()
+}
+
+// 指纹里的稳定 id：同一进程内保持不变，等价于一个 Codex 窗口的寿命。
+const CODEX_FINGERPRINT = {
+  installationId: readCodexInstallationId(),
+  windowId: randomUUID(),
+  sessionId: randomUUID(),
+}
+
+// 补齐引擎指纹头（不含 user-agent）。
+function codexIdentityHeaders(ua) {
+  if (!isCodexFamilyUa(ua)) return {}
+  return {
+    originator: codexOriginatorOf(ua),
+    version: CODEX_ENGINE_VERSION,
+    session_id: CODEX_FINGERPRINT.sessionId,
+    conversation_id: CODEX_FINGERPRINT.sessionId,
+    "thread-id": CODEX_FINGERPRINT.sessionId,
+    "x-client-request-id": randomUUID(),
+    "x-codex-window-id": CODEX_FINGERPRINT.windowId,
+    "x-codex-installation-id": CODEX_FINGERPRINT.installationId,
+    "x-codex-turn-metadata": JSON.stringify({
+      installation_id: CODEX_FINGERPRINT.installationId,
+      session_id: CODEX_FINGERPRINT.sessionId,
+      thread_id: CODEX_FINGERPRINT.sessionId,
+      turn_id: randomUUID(),
+      window_id: CODEX_FINGERPRINT.windowId,
+      turn_started_at_unix_ms: Date.now(),
+    }),
+  }
+}
+
+// 站点把「身份不匹配 / 版本不可识别 / 版本过低 / 缺引擎指纹」四类拒绝
+// 统一成一句中文，不再回 client_not_allowed，所以只能按正文特征判断。
+// 空正文或非 JSON 的 403（Cloudflare/WAF 页）也按身份问题对待一次。
+const CLIENT_REJECTION_MARKERS = [
+  "client_not_allowed",
+  "编程客户端",
+  "codex_cli_only",
+  "missing_engine_fingerprint",
+  "codex_not_matched_ua",
+  "codex_version_too_low",
+  "codex_version_undetectable",
+]
+
+function looksLikeClientRejection(text) {
+  const value = String(text ?? "").toLowerCase()
+  if (!value) return true
+  return CLIENT_REJECTION_MARKERS.some((marker) => value.includes(marker.toLowerCase()))
+}
+
+// 出站身份写入口：UA 与指纹一起写，保证两者自洽。
+// force=true 时覆盖已有身份头（换身份重试时用，否则旧 originator 会和新 UA 错配）；
+// 平时真客户端自带的指纹比我们编的可信，一律不覆盖。
+function applyCodexIdentity(headers, ua, force = false) {
+  headers.set("user-agent", ua)
+  for (const [name, value] of Object.entries(codexIdentityHeaders(ua))) {
+    if (force || !headers.get(name)) headers.set(name, value)
+  }
+  return headers
 }
 
 function itemText(item) {
@@ -712,6 +894,12 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
   if (!isClaudeModel(body.model) && body.reasoning && typeof body.reasoning === "object") {
     const effort = String(body.reasoning.effort ?? "").toLowerCase()
     let next = body.reasoning
+    // Astra 这类模型不认 none/minimal（400 does not support reasoning effort），
+    // 直接去掉档位让上游取默认值。
+    if (effort === "none" || effort === "minimal" || effort === "off" || effort === "disabled") {
+      next = { ...next }
+      delete next.effort
+    }
     if (effort === "ultra") next = { ...next, effort: "max" }
     // 明确要一次摘要（上游愿意转发时一定转发）
     if (next.summary === undefined) next = { ...next, summary: "auto" }
@@ -815,6 +1003,7 @@ async function probeToolSupport(baseUrl, key, model, ua) {
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
         "user-agent": ua,
+        ...codexIdentityHeaders(ua),
       },
       body: JSON.stringify({
         model,
@@ -1528,6 +1717,11 @@ export const _internal = {
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
+  applyCodexIdentity,
+  codexIdentityHeaders,
+  isCodexFamilyUa,
+  CODEX_UA,
+  CODEX_FALLBACK_UA,
 }
 
 export const XingchiPlugin = async (input, options) => {
@@ -2014,7 +2208,7 @@ export const XingchiPlugin = async (input, options) => {
               body = encode(serialized)
               replayable = true
             }
-            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
+            if (!claudeRequest) applyCodexIdentity(headers, pickUserAgent(headers.get("user-agent"), userAgent))
             // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
             const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
 
@@ -2056,8 +2250,11 @@ export const XingchiPlugin = async (input, options) => {
                 if (await recover(recoveryTransportFailure(error))) continue
                 throw error
               }
-              const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
-                headers.get("user-agent") !== DEFAULT_UA
+              // 站点不再回 client_not_allowed，403 只给一句统一中文，所以先按正文判定
+              // 是不是身份拒绝（额度类 403 不能换身份重试，超出次数会白烧额度）。
+              const maybeFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
+                headers.get("user-agent") !== CODEX_FALLBACK_UA
+              const canFallbackUa = maybeFallbackUa
               const observeFailure = toolScope && !fetched.redirected ? async failure => {
                 if (rejectsToolCalls(failure, fetched.status)) {
                   await rememberProbe(await probeCacheStore(magpieDir), toolScope, false)
@@ -2079,6 +2276,8 @@ export const XingchiPlugin = async (input, options) => {
               const res = inspected.response
               let feedback = inspected.feedback
               let clientNotAllowed = inspected.errorCode === "client_not_allowed"
+              // 身份拒绝只在看到 403 正文后确认；没进正文分支时保持 false。
+              let clientRejected = clientNotAllowed
               let outputStarted = false
               let failure = inspected.failure
               if (replayable && feedback === undefined &&
@@ -2096,8 +2295,10 @@ export const XingchiPlugin = async (input, options) => {
                 } else {
                   const peek = await res.clone().text()
                   // 两种网关拒绝各重试一次；默认不重试普通上游失败。
-                  clientNotAllowed ||= peek.includes("client_not_allowed")
                   try { error = JSON.parse(peek) } catch {}
+                  // 正文解析不出来（HTML 拦截页等）也按身份拒绝处理一次，反正只多一次请求。
+                  clientRejected ||= looksLikeClientRejection(peek) || error === undefined
+                  clientNotAllowed ||= peek.includes("client_not_allowed")
                 }
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
                 outputStarted = hasResponseOutput(error)
@@ -2105,9 +2306,9 @@ export const XingchiPlugin = async (input, options) => {
                   await observeFailure(failure ?? recoveryFailure(error, res.ok ? undefined : "error"))
                 }
               }
-              if (canFallbackUa && clientNotAllowed && !outputStarted) {
+              if (canFallbackUa && clientRejected && !outputStarted) {
                 uaRetried = true
-                headers.set("user-agent", DEFAULT_UA)
+                applyCodexIdentity(headers, CODEX_FALLBACK_UA, true)
                 if (res.body) await res.body.cancel().catch(() => {})
                 continue
               }

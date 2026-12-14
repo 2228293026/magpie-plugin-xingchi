@@ -338,8 +338,10 @@ test("关闭封装时，明确的 HTTP 403 SSE UA 拒绝仍能回退一次", asy
     const loader = await client({ historyPacking: false, userAgent: "claude" })
     expect(await (await send(loader, 2)).text()).toBe(completed)
     expect(uas).toHaveLength(2)
+    // 显式配置的 claude 预设先按原样发出（上游按 Claude 协议对待），
+    // 403 身份拒绝后换成本插件的 Codex 备用身份，且只换一次。
     expect(uas[0]).toStartWith("claude-cli/")
-    expect(uas[1]).toStartWith("opencode/")
+    expect(uas[1]).toStartWith("codex-tui/")
   })
 })
 

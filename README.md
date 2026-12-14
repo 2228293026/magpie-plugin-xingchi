@@ -202,40 +202,48 @@ magpie quota        # 额度窗口上会多一个「每日签到」条目
 
 ## 选 UA
 
-网关按 UA 第一段放行客户端，UA 就是「用哪个客户端身份访问网关」：
+出站默认就是 **Codex CLI 身份**（`codex_cli_rs/<版本>`），因为它是当前唯一能同时满足
+星驰「身份 + 版本 + 引擎指纹」三关的身份。一般不用手动选：
 
 ```sh
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
+magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex"}'
 ```
 
-可用预设：`opencode`（默认）、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo`，
-也可以直接给完整的 UA 字符串。不选时保留上游 agent 自带的 UA（若在白名单里）。
-详见下面的「User-Agent 白名单」。
+可用预设：`codex`（默认）、`opencode`、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo`，
+也可以直接给完整的 UA 字符串。详见下面的「客户端身份（三因子）」。
 
 ## 网关限制与本插件的处理
 
-### 1. User-Agent 白名单
+### 1. 客户端身份（三因子）
 
-网关按 UA 判定客户端，并对 Codex 和 OpenCode 检查最低版本。实测规则：
+网关对 OpenAI 线上模型按**三因子 AND** 判定，缺一项就 403：
 
-- Codex CLI 需 `>= 0.150`，OpenCode 需 `>= 2.0`；
-- 大小写不敏感（`OPENCODE/1.0` 与 `opencode/1.0` 都放行）；
-- 必须是 `<token>/…` 的形式，单独的 `opencode` 被拒。
+1. **身份**：UA 首段命中官方客户端家族、`originator` 命中官方集合，或命中站点白名单
+   （`originator` + `ua_contains` 双因子）；
+2. **版本**：官方身份必须能从 UA 解析出 `X.Y.Z` 并落在站点区间内
+   （Codex CLI `>= 0.150`、OpenCode `>= 2.0`；白名单/app-server 候选跳过这一关）；
+3. **引擎指纹**：请求头至少带一个 `x-codex-*`，否则 `missing_engine_fingerprint`
+   （白名单条目带 `skip_engine_fingerprint` 时才免）。
 
-星驰当前提示支持 Codex Desktop / Codex CLI（CLI 版本需 `>= 0.150`），以及 OpenCode
-（需 `>= 2.0`）。Codex CLI 的请求标识使用 `codex_cli_rs/<版本>`，插件会保留该 UA。
+关键推论：**只把 UA 改成 Codex 是不够的**，站点会挂在第 3 关，所以插件除了 UA 还会补齐
+指纹头（`originator`、`version`、`session_id`、`thread-id`、`x-codex-window-id`、
+`x-codex-installation-id`、`x-codex-turn-metadata`）。`originator` 必须与 UA 首段一致
+（上游按「首段 === originator」校验，错配一律 404）。
+
+所有拒绝原因都被网关合并成同一句中文，看不出挂在哪一关：
+
+```json
+{"error":{"message":"本站 OpenAI 模型仅支持最新交互式官方编程客户端使用（…）"}}
+```
 
 已确认的客户端 token：
 
-`claude-cli`、`claude-code`、`codex_cli_rs`、`opencode`、`omp`、`pi`、`cline`、`cursor`、`trae`、
-`qoder`、`minis`、`zcode`、`hermes`、`hermes-agent`、`workbuddy`、
+`claude-cli`、`claude-code`、`codex_cli_rs`、`codex-tui`、`codex_vscode`、`codex_app`、
+`codex_chatgpt_desktop`、`codex_atlas`、`codex desktop`、`opencode`、`omp`、`pi`、`cline`、
+`cursor`、`trae`、`qoder`、`minis`、`zcode`、`hermes`、`hermes-agent`、`workbuddy`、
 `deepseek-harness`、`kilo-code`、`roo-code`
 
-其余（例如 Bun 默认的 `Bun/1.4.2`）返回 403：
-
-```json
-{"error":{"code":"client_not_allowed","message":"本站仅支持编程客户端使用：…"}}
-```
+站点明确拒绝**无头批处理**身份，`codex_exec/`、`codex_sdk_ts/` 永不使用（收到也不透传）。
 
 #### 选 UA
 
@@ -256,7 +264,8 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.177.4"
 
 | 预设 | 实际发送的 UA |
 | --- | --- |
-| `opencode`（默认） | `opencode/2.4.5` |
+| `codex`（默认） | `codex_cli_rs/0.177.4 (Windows 10.0.26300; x86_64) unknown` |
+| `opencode` | `opencode/2.4.5` |
 | `claude` | `claude-cli/2.1.327 (external, cli)` |
 | `cline` | `Cline/3.0.74` |
 | `cursor` | `Cursor/1.0.3` |
@@ -270,10 +279,14 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.177.4"
 
 不选时的行为：
 
-- 上游 agent 自带的 UA 若在白名单里就**原样保留**（例如 Claude Code 的
-  `claude-cli/2.1.327 (external, cli)` 或 Codex CLI 的 `codex_cli_rs/0.177.4`），网关看到的仍是真实客户端；
-- 否则替换成默认的 `opencode/2.4.5`，满足网关要求的最低版本；
-- 若选中的 UA 被网关 403 拒绝（`client_not_allowed`），插件自动用默认 UA 重试一次。
+- 上游 agent 自带的 UA 若在白名单里、过版本门槛、且不是协议专用身份，就**原样保留**
+  （例如 Codex CLI 的 `codex_cli_rs/0.177.4` 或 Codex Desktop 的 `Codex Desktop/…`），
+  网关看到的仍是真实客户端身份，指纹头也不会覆盖它自带的；
+- 否则替换成默认的 `codex_cli_rs/0.177.4`，一次补齐 UA + `originator` + 指纹头；
+- `claude-cli` / `claude-code` 只适用于 Anthropic 协议，OpenAI 线上会被判跨协议调用，一律换掉；
+- 若仍是 403 且判定为身份拒绝（正文含统一中文提示、`client_not_allowed`、
+  `missing_engine_fingerprint` 等，或正文不可解析），插件换 `codex-tui/0.177.4` 重试一次；
+  额度类 403 不重试，以免白烧额度。
 
 Claude 模型走 Anthropic Messages。星驰只放行系统提示里带 Claude Code 身份的 Claude 请求
 （实测与 UA、请求头无关），所以发往星驰的 Claude 请求如果没有带，插件会在 Messages 的
@@ -512,7 +525,7 @@ bun test tests/history-reasoning.test.mjs tests/history-reasoning-loader.test.mj
 
 | 选项 | 默认值 | 用途 |
 | --- | --- | --- |
-| `userAgent` | 未设置 | 指定上游客户端 UA。支持 UA 预设名或完整字符串；留空时保留识别到的 Codex / OpenCode UA，其他 UA 回退到 `opencode/2.4.5`。 |
+| `userAgent` | 未设置 | 指定上游客户端 UA。支持 UA 预设名或完整字符串；留空时保留合规的 Codex / OpenCode UA，其他 UA 回退到 `codex_cli_rs/0.177.4`（并自动补齐 `x-codex-*` 指纹头）。 |
 | `historyPacking` | `true` | 合并较早的可读历史，排除文本归档中的不透明推理密文；无需 Codex 钩子。 |
 | `presetTurnLimits` | `true` | 缺少模型回复预算时，超过 95 个模型条目就尝试提前封装；需要开启 `historyPacking`。 |
 | `codexAutoHandoff` | `false` | 通过下方的 Codex 钩子自动创建续接会话。 |

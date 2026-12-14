@@ -47,13 +47,22 @@ test("uaToken 只取斜杠前的客户端名", () => {
   expect(uaToken(undefined)).toBe(null)
 })
 
-test("保留受支持的 Codex CLI UA，其余替换成符合最低版本要求的默认客户端", () => {
-  expect(pickUserAgent("claude-cli/2.0.0")).toBe("claude-cli/2.0.0")
+test("保留受支持的 Codex CLI UA，其余替换成满足三因子的默认 Codex 身份", () => {
+  // Claude 身份只适用于自家协议，OpenAI 线上会被判跨协议调用，一律换掉。
+  expect(pickUserAgent("claude-cli/2.0.0")).toBe(DEFAULT_UA)
   expect(pickUserAgent("cursor/1.0")).toBe("cursor/1.0")
   expect(pickUserAgent("codex_cli_rs/0.177.4 (Windows; x86_64)")).toBe("codex_cli_rs/0.177.4 (Windows; x86_64)")
+  // Codex 家族但低于 >= 0.150 的门槛，站点会判旧版。
+  expect(pickUserAgent("codex_cli_rs/0.120.0 (Windows; x86_64)")).toBe(DEFAULT_UA)
+  // 无头批处理身份在站点黑名单里，即使版本够也不透传。
+  expect(pickUserAgent("codex_exec/0.177.4 (Windows; x86_64)")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("codex_sdk_ts/0.177.4")).toBe(DEFAULT_UA)
+  // OpenCode 仍可用，但必须过 >= 2.0.0 的门槛。
+  expect(pickUserAgent("opencode/2.4.5")).toBe("opencode/2.4.5")
+  expect(pickUserAgent("opencode/1.19.6")).toBe(DEFAULT_UA)
   expect(pickUserAgent("Bun/1.4.2")).toBe(DEFAULT_UA)
   expect(pickUserAgent(null)).toBe(DEFAULT_UA)
-  expect(DEFAULT_UA).toBe("opencode/2.4.5")
+  expect(DEFAULT_UA).toStartWith("codex_cli_rs/")
 })
 
 test("Responses 请求保留 Codex CLI UA 发往星驰", async () => {
