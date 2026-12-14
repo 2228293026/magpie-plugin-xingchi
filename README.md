@@ -275,6 +275,18 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.177.4"
 - 否则替换成默认的 `opencode/2.4.5`，满足网关要求的最低版本；
 - 若选中的 UA 被网关 403 拒绝（`client_not_allowed`），插件自动用默认 UA 重试一次。
 
+#### 只认 Codex 身份的模型
+
+网关除了通用白名单，还对个别模型单独要求客户端身份。实测同一个 `gpt-6.3-astra`
+请求：发 `opencode/2.4.5`（`Opencode` 本身在白名单里、版本也达标）回
+HTTP 403「仅支持最新交互式官方编程客户端使用…不支持无头批处理及破坏缓存的客户端」；
+只把 UA 换成 Codex CLI 的 `codex_cli_rs/0.177.4`，其余请求体不变，即返回 HTTP 200。
+这解释了同一账号在 Magpie 里 Model test 与其它客户端都失败、换 Codex 就正常。
+
+因此插件对这类模型固定发 `codex_cli_rs/0.177.4`，忽略 `userAgent` 选项和上游 UA，
+也不在 403 后退回 `opencode`。当前清单只有 `gpt-6.3-astra`（含 `-g<组号>` 分组标记）；
+其它 GPT 模型的 403 是 `insufficient dedicated balance for this group` 这类余额问题，与此无关。
+
 Claude 模型走 Anthropic Messages。星驰只放行系统提示里带 Claude Code 身份的 Claude 请求
 （实测与 UA、请求头无关），所以发往星驰的 Claude 请求如果没有带，插件会在 Messages 的
 `system` 或 Responses 的 `instructions` 最前面补上 `You are Claude Code, Anthropic's official CLI for Claude.`；

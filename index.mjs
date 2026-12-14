@@ -125,6 +125,22 @@ function isClaudeModel(id) {
   return typeof id === "string" && id.startsWith("claude-")
 }
 
+// 星驰对部分旗舰模型按客户端身份单独放行：同一个 gpt-6.3-astra 请求，发
+// opencode/2.4.5 回 403「仅支持最新交互式官方编程客户端…」，换成 Codex CLI 的
+// UA 就返回 200（实测）。这类模型不能用默认 UA，也不能在 403 后退回默认 UA。
+const CODEX_UA = "codex_cli_rs/0.177.4"
+const CODEX_CLIENT_MODELS = new Set(["gpt-6.3-astra"])
+
+function requiresCodexClient(model) {
+  return typeof model === "string" && CODEX_CLIENT_MODELS.has(model.replace(GROUP_MARK, ""))
+}
+
+// 请求该用的客户端身份：Codex 专属模型一律用 Codex CLI，其余沿用原有选择。
+function requestUserAgent(model, current, override) {
+  if (requiresCodexClient(model)) return CODEX_UA
+  return pickUserAgent(current, override)
+}
+
 // 星驰只放行系统提示里带 Claude Code 身份的 Claude 请求（实测：UA 和请求头都不看）。
 // 调用方没有带时补在最前面；真 Claude Code 已经带了，原样不动。
 const CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
@@ -814,7 +830,7 @@ async function probeToolSupport(baseUrl, key, model, ua) {
       headers: {
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
-        "user-agent": ua,
+        "user-agent": requiresCodexClient(model) ? CODEX_UA : ua,
       },
       body: JSON.stringify({
         model,
@@ -1497,6 +1513,8 @@ function emailOf(auth) {
 export const _internal = {
   normalizeResponsesBody,
   pickUserAgent,
+  requestUserAgent,
+  requiresCodexClient,
   resolveUserAgent,
   uaToken,
   probeToolSupport,
@@ -1528,6 +1546,7 @@ export const _internal = {
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
+  CODEX_UA,
 }
 
 export const XingchiPlugin = async (input, options) => {
@@ -1950,6 +1969,7 @@ export const XingchiPlugin = async (input, options) => {
             let replayable = false
             let originalText
             let serialized
+            let requestModel
             let scope
             let modelScope
             let responsesPost = false
@@ -1993,6 +2013,7 @@ export const XingchiPlugin = async (input, options) => {
                 : value => value === text ? sourceBody : new TextEncoder().encode(value)
               try {
                 const parsed = JSON.parse(originalText)
+                requestModel = typeof parsed?.model === "string" ? parsed.model : undefined
                 claudeRequest = isClaudeModel(parsed?.model)
                 if (parsed && typeof parsed === "object" && "input" in parsed) {
                   canPack = Array.isArray(parsed.input) && (parsed.input.filter(item => item?.role === "user").length > 1 ||
@@ -2014,7 +2035,8 @@ export const XingchiPlugin = async (input, options) => {
               body = encode(serialized)
               replayable = true
             }
-            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
+            // Codex 专属模型先于普通 UA 选择生效：这类模型只认 Codex 客户端身份。
+            if (!claudeRequest) headers.set("user-agent", requestUserAgent(requestModel, headers.get("user-agent"), userAgent))
             // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
             const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
 
@@ -2056,7 +2078,8 @@ export const XingchiPlugin = async (input, options) => {
                 if (await recover(recoveryTransportFailure(error))) continue
                 throw error
               }
-              const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
+              const canFallbackUa = !claudeRequest && !requiresCodexClient(requestModel) &&
+                fetched.status === 403 && replayable && !uaRetried &&
                 headers.get("user-agent") !== DEFAULT_UA
               const observeFailure = toolScope && !fetched.redirected ? async failure => {
                 if (rejectsToolCalls(failure, fetched.status)) {

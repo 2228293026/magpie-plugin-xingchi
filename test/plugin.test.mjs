@@ -13,6 +13,8 @@ import {
 const {
   normalizeResponsesBody,
   pickUserAgent,
+  requestUserAgent,
+  requiresCodexClient,
   resolveUserAgent,
   uaToken,
   probeToolSupport,
@@ -37,7 +39,47 @@ const {
   ensureGroupKeys,
   UA_PRESETS,
   DEFAULT_UA,
+  CODEX_UA,
 } = _internal
+
+test("Codex 专属模型强制使用 Codex 客户端身份", () => {
+  expect(requiresCodexClient("gpt-6.3-astra")).toBe(true)
+  expect(requiresCodexClient("gpt-6.3-astra-g4")).toBe(true)
+  expect(requiresCodexClient("gpt-6.1-sol")).toBe(false)
+  expect(requiresCodexClient(undefined)).toBe(false)
+  expect(requestUserAgent("gpt-6.3-astra", "opencode/2.4.5")).toBe(CODEX_UA)
+  expect(requestUserAgent("gpt-6.3-astra", "opencode/2.4.5", "claude")).toBe(CODEX_UA)
+  expect(requestUserAgent("gpt-6.1-sol", "codex_cli_rs/0.177.4")).toBe("codex_cli_rs/0.177.4")
+  expect(requestUserAgent("gpt-6.1-sol", "Bun/1.4.2")).toBe(DEFAULT_UA)
+})
+
+test("gpt-6.3-astra 请求不带 opencode 身份，其他模型不受影响", async () => {
+  const original = globalThis.fetch
+  const sent = []
+  try {
+    globalThis.fetch = async (input, init) => {
+      const body = JSON.parse(String(init?.body ?? (await new Request(input, init).text())))
+      sent.push({ model: body.model, ua: new Headers(init?.headers).get("user-agent") })
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await XingchiPlugin({ client: {} }, {})
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    const send = (model) => loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "opencode/2.4.5" },
+      body: JSON.stringify({ model, input: "ping" }),
+    })
+
+    await send("gpt-6.3-astra")
+    await send("gpt-6.1-sol")
+    expect(sent).toEqual([
+      { model: "gpt-6.3-astra", ua: CODEX_UA },
+      { model: "gpt-6.1-sol", ua: "opencode/2.4.5" },
+    ])
+  } finally {
+    globalThis.fetch = original
+  }
+})
 
 test("uaToken 只取斜杠前的客户端名", () => {
   expect(uaToken("omp/18.22.2")).toBe("omp")
