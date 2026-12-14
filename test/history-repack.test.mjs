@@ -47,8 +47,9 @@ test("连续几轮的归档字节一致，重复的当前请求排在最后", ()
     expect(next[1].text).toBe(first[1].text)
   }
 
-  // 跨过对齐位置才整体前移一次。
-  expect(archiveOf(110)[1].text).not.toBe(first[1].text)
+  // 跨过对齐位置才整体前移一次：105 起归档 15 条，到 115 跨入下一个 15 条边界。
+  expect(archiveOf(114)[1].text).toBe(first[1].text)
+  expect(archiveOf(115)[1].text).not.toBe(first[1].text)
 })
 
 test("重复的当前请求排在归档之后，不会把前缀提前打断", () => {

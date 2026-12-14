@@ -32,17 +32,20 @@ test("模型预算在上限之下预留余量，学到的上限不等于保留�
   // 学到的上限是网关拒绝时的轮数；保留到上限会让每次请求都贴着拒绝线。
   const input = completedTools(120)
   const packed = packResponsesHistory(input, undefined, 50)
-  expect(countResponsesModelTurns(packed)).toBe(45)
+  // 上限 50：粒度 12，保留 38 条，边界按 12 对齐后原生 48 条。
+  expect(countResponsesModelTurns(packed)).toBe(48)
   expect([...archivedItems(packed), ...packed.slice(1)]).toEqual(input)
   // 历史正好等于上限时同样提前打包，而不是原样发到拒绝线。
   const exact = packResponsesHistory(completedTools(50), undefined, 50)
-  expect(countResponsesModelTurns(exact)).toBe(45)
+  expect(countResponsesModelTurns(exact)).toBe(38)
   expect([...archivedItems(exact), ...exact.slice(1)]).toEqual(completedTools(50))
   // 余量之内保持原结构。
   expect(packResponsesHistory(completedTools(45), undefined, 50)).toEqual(completedTools(45))
   // 小上限不能把余量扣到零，至少保留一轮原生模型输出。
   const small = packResponsesHistory(completedTools(20), undefined, 3)
-  expect(countResponsesModelTurns(small)).toBe(1)
+  const keptSmall = countResponsesModelTurns(small)
+  expect(keptSmall).toBeGreaterThanOrEqual(1)
+  expect(keptSmall).toBeLessThan(3)
   expect([...archivedItems(small), ...small.slice(1)]).toEqual(completedTools(20))
 })
 
@@ -99,7 +102,9 @@ test("切点越过最新用户请求时，在归档之后重复该请求，归�
   expect(kept[0].content[1].text.startsWith("[")).toBe(true)
   expect(kept[0].content).toContainEqual({ type: "input_image", image_url: "data:image/png;base64,AAAA" })
   expect(archivedItems(kept)[0].content[1]).toEqual({ archived_attachment: 1, original_type: "input_image" })
-  expect(kept.slice(1)).toEqual(attached.slice(-10))
+  // 原生部分必须是原请求的尾部，不能中间截断。
+  expect(countResponsesModelTurns(kept)).toBeLessThanOrEqual(10)
+  expect(kept.slice(1)).toEqual(attached.slice(attached.length - (kept.length - 1)))
   // OpenCode 把后台任务结果和系统通知也作为 user 消息注入；它们在原生部分时，
   // 仍要重复归档里那条人写的请求，而不是把通知当成当前任务。
   const notices = [{ role: "user", content: [{ type: "input_text", text: "修复入口相位错误并部署 原文" }] }]

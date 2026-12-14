@@ -46,6 +46,7 @@
     "options": {
       "historyPacking": true,
       "presetTurnLimits": true,
+      "repackQuantum": 15,
       "upstreamRecovery": false,
       "autoProvisionKeys": false,
       "probeToolCapabilities": false,

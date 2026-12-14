@@ -28,7 +28,8 @@ test("真实接口探针遵守四次调用预算并验证修复前后与 SSE 契
     const parts = body.input[0].content
     const archived = JSON.parse(parts.find(part => part.text?.startsWith("[")).text)
     const reasoning = archived.filter(item => item.type === "reasoning")
-    expect(reasoning).toHaveLength(8)
+    // 保留量随对齐粒度变化：归档边界前移后进入归档的推理条目数。
+    expect(reasoning).toHaveLength(6)
     expect(reasoning.every(item => Object.hasOwn(item, "encrypted_content"))).toBe(requests.length === 2)
     const project = archived[0].content.match(/project=([^;]+)/)[1]
     const result = { status: "completed", usage, output: [{ type: "message", role: "assistant", content: [

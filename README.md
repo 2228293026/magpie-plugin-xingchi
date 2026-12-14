@@ -347,8 +347,10 @@ Claude 的 `max` 不套用 GPT 的 `xhigh` 降级规则。
   预设只作用于配置网关的非 Claude `POST /responses`，不设定用户轮次上限，也不触发 Codex 自动续接。
   封装会改写 `input` 开头，上游的前缀缓存随之失效，因此不允许「提前 5 个位置就每轮重打包」：
   打包后原生部分只有 95 条，要到再次达到上限才会重打包，期间前缀保持不变（见 issue #16）。
-  归档边界还按 5 条对齐：客户端每轮重发的是原始历史，边界只由轮数推算，
-  因此连续 5 轮落在同一个边界上、归档字节完全相同，只有跨过对齐位置时才整体前移一次。
+  归档边界按 `repackQuantum`（默认 15 条模型条目）对齐：客户端每轮重发的是原始历史，
+  边界只由轮数推算，因此连续多轮落在同一个边界上、归档字节完全相同，只有跨过对齐位置时才整体前移一次。
+  真实 Claude Code 每轮约新增 3 个模型条目，15 条粒度意味着同一个归档大约能撑 5 轮；
+  把粒度调到 5 会让归档几乎每轮都在变，实测 12 轮里出现 12 个不同的归档。
   重复的「当前请求」排在归档与附件之后，避免这条每轮都会变的文本把前缀提前打断。
 - 设置 `presetTurnLimits: false` 可关闭预设，只根据上游反馈合并历史。收到明确的 `session_turn_limit_exceeded` 后，
   插件从结构化字段或中英文错误消息读取轮数，按新值封装原始历史并重试一次。
@@ -538,7 +540,8 @@ bun test tests/history-reasoning.test.mjs tests/history-reasoning-loader.test.mj
 | --- | --- | --- |
 | `userAgent` | 未设置 | 指定上游客户端 UA。支持 UA 预设名或完整字符串；留空时保留识别到的 Codex / OpenCode UA，其他 UA 回退到 `opencode/2.5.0`。 |
 | `historyPacking` | `true` | 合并较早的可读历史，排除文本归档中的不透明推理密文；无需 Codex 钩子。 |
-| `presetTurnLimits` | `true` | 缺少模型回复预算时，超过 95 个模型条目就尝试提前封装；需要开启 `historyPacking`。 |
+| `presetTurnLimits` | `true` | 缺少模型回复预算时，按 100 个模型条目做预算，达到上限才封装；需要开启 `historyPacking`。 |
+| `repackQuantum` | `15` | 归档边界的对齐粒度（模型条目）。粒度越大，同一个归档能撑更多轮、前缀缓存命中更久，代价是每次封存归档得更多。实际上限为「预算的 1/4」，小预算会自动缩小。 |
 | `codexAutoHandoff` | `false` | 通过下方的 Codex 钩子自动创建续接会话。 |
 | `codexAutoOpen` | `true` | 交接完成后在 Codex 桌面端打开新会话；仅在自动续接开启时作用。 |
 | `autoProvisionKeys` | `false` | 允许登录时创建/改绑 API key，并为没有 key 的分组建 key。会修改星驰面板；默认关闭。 |

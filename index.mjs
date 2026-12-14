@@ -731,7 +731,7 @@ function itemText(item) {
 }
 
 // 把 Responses 请求体改写成网关能接受的形式。
-function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxModelTurns } = {}) {
+function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxModelTurns, repackQuantum } = {}) {
   let body
   try {
     body = JSON.parse(text)
@@ -781,7 +781,7 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
 
   if ("previous_response_id" in body) delete body.previous_response_id
   body.store = false
-  if (historyPacking) body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns)
+  if (historyPacking) body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
   return JSON.stringify(body)
 }
 
@@ -1578,8 +1578,11 @@ export const XingchiPlugin = async (input, options) => {
   // Responses 可选预设 UA；Claude 请求沿用真实客户端发送的 UA。
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
-  // 预设只用于冷启动。packResponsesHistory 自己会留出 5 个模型条目的余量。
+  // 预设只用于冷启动。packResponsesHistory 按 repackQuantum 留出余量并对齐归档边界。
   const presetModelTurns = options?.presetTurnLimits === false ? undefined : 100
+  const repackQuantum = Number.isSafeInteger(options?.repackQuantum) && options.repackQuantum > 0
+    ? Math.min(options.repackQuantum, 60)
+    : undefined
   const upstreamRecovery = options?.upstreamRecovery === true
   const autoProvisionKeys = options?.autoProvisionKeys === true
   const probeToolCapabilities = options?.probeToolCapabilities === true
@@ -1997,7 +2000,12 @@ export const XingchiPlugin = async (input, options) => {
             let canPack = false
             const packingOptions = async () => {
               const [maxTurns, maxModelTurns] = await Promise.all([turnLimits.get(scope), turnLimits.get(modelScope)])
-              return { historyPacking, maxTurns, maxModelTurns: maxModelTurns ?? (responsesPost ? presetModelTurns : undefined) }
+              return {
+                historyPacking,
+                maxTurns,
+                maxModelTurns: maxModelTurns ?? (responsesPost ? presetModelTurns : undefined),
+                repackQuantum,
+              }
             }
             if (body != null && !multipart) {
               const sourceBody = body

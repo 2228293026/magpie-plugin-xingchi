@@ -106,7 +106,7 @@ test("第一次超限学习上限并重试，下一次直接按已知上限封�
   })
 })
 
-test("默认开启 100 轮预设，首发保留 95 次原生调用，关闭预设或打包时保留原文", async () => {
+test("默认开启 100 轮预设，按对齐边界保留原文，关闭预设或打包时保留原文", async () => {
   const input = toolConversation(105)
   const sent = []
   await withFetch((_url, _init, body) => {
@@ -120,7 +120,8 @@ test("默认开启 100 轮预设，首发保留 95 次原生调用，关闭预�
     await send(await loader({ presetTurnLimits: false }), input)
     expect(sent).toHaveLength(4)
     expect(sent[0]).toEqual(toolConversation(95))
-    expect(sent[1].filter(item => item.type === "function_call")).toHaveLength(95)
+    // 105 条时按 15 条粒度对齐，归档 15 条、原生保留 90 条。
+    expect(sent[1].filter(item => item.type === "function_call")).toHaveLength(90)
     expect(reconstruct(sent[1])).toEqual(input)
     expect(sent[2]).toEqual(input)
     expect(sent[3]).toEqual(input)
@@ -140,7 +141,7 @@ test("预设服从实际模型反馈，零预算重试和重启后都有效", as
       for (let i = 0; i < 2; i++) {
         expect((await send(await loader({ presetTurnLimits: true }, auth, directory), input)).status).toBe(200)
       }
-      expect(sent).toEqual([95, 0, 0])
+      expect(sent).toEqual([90, 0, 0])
     })
   })
 })
@@ -203,7 +204,7 @@ test("模型预算到期后默认恢复预设，关闭预设时恢复原生历�
       return Response.json({ status: "completed", output: [] })
     }, async () => {
       expect((await send(await loader({}, auth, directory), input)).status).toBe(200)
-      expect(sent[0].filter(item => item.type === "function_call")).toHaveLength(95)
+      expect(sent[0].filter(item => item.type === "function_call")).toHaveLength(90)
       expect(reconstruct(sent[0])).toEqual(input)
       expect((await send(await loader({ presetTurnLimits: false }, auth, directory), input)).status).toBe(200)
       expect(sent).toHaveLength(2)

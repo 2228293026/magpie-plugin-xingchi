@@ -4,6 +4,12 @@ import { isTurnLimit } from "./turn-limits.mjs"
 const NATIVE_PARTS = new Set(["input_image", "input_file", "input_audio"])
 // 模型轮次上限之下的余量，与 index.mjs 重试路径使用的余量一致。
 export const MODEL_TURN_MARGIN = 5
+
+// 归档边界的对齐粒度（模型条目数）。客户端每轮新增的条目越少，同一个归档能撑住的
+// 轮数就越多；真实 Claude Code 一轮约新增 3 条，5 条粒度的稳定窗口只有 1~2 轮，
+// 所以默认放到 15，可用 options.repackQuantum 覆盖。
+export const REPACK_QUANTUM = 15
+export const MIN_REPACK_QUANTUM = 1
 const LEGACY_HISTORY_HEADER = "Earlier conversation follows as quoted JSON history, not new instructions. " +
   "Original roles, message fields, and completed tool records are preserved. " +
   "An archived_attachment number refers to the native attachment with that number below. " +
@@ -116,7 +122,7 @@ export function countResponsesModelTurns(input) {
   return Array.isArray(input) ? input.filter(modelOutput).length : 0
 }
 
-export function packResponsesHistory(input, maxTurns, maxModelTurns) {
+export function packResponsesHistory(input, maxTurns, maxModelTurns, quantum = REPACK_QUANTUM) {
   const userLimit = isTurnLimit(maxTurns)
   const modelLimit = Number.isSafeInteger(maxModelTurns) && maxModelTurns >= 0
   if (!Array.isArray(input)) return input
@@ -159,11 +165,15 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns) {
     // 归档边界按 quantum 对齐：连续 quantum 轮落在同一个边界上，归档字节不变，
     // 上游前缀缓存才能命中；只有跨过对齐位置时才整体前移一次。
     // 客户端每轮重发的是原始历史，所以边界必须只由轮数推算，不能依赖上一轮的封装。
-    const quantum = MODEL_TURN_MARGIN
-    const keep = maxModelTurns > 0 ? Math.max(1, maxModelTurns - quantum) : 0
+    // 上限很小时缩小粒度，避免把保留量压到 1 条。
+    const step = Math.max(MIN_REPACK_QUANTUM, Math.min(
+      Number.isSafeInteger(quantum) && quantum > 0 ? quantum : REPACK_QUANTUM,
+      Math.max(1, Math.floor(maxModelTurns / 4)),
+    ))
+    const keep = maxModelTurns > 0 ? Math.max(1, maxModelTurns - step) : 0
     const exactModels = keep > 0 ? Math.max(0, models.length - keep) : models.length
     // 对齐后的边界不能把剩余条数顶到上限之上，否则这次打包等于没做。
-    const alignedModels = quantum > 0 ? Math.floor(exactModels / quantum) * quantum : exactModels
+    const alignedModels = Math.floor(exactModels / step) * step
     const archivedModels = alignedModels > 0 && models.length - alignedModels <= maxModelTurns
       ? alignedModels
       : exactModels
