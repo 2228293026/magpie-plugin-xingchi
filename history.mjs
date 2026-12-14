@@ -141,7 +141,9 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns) {
     }
     if (typeof item?.id === "string" && item.type !== "item_reference") ids.set(item.id, index)
   }
-  const modelPacking = modelLimit && models.length > Math.max(1, maxModelTurns - MODEL_TURN_MARGIN)
+  // 打包会改写 input 开头，前缀缓存随即失效，所以只在真的要碰到上限时才打包：
+  // 提前留出 MARGIN 条就开始打包的话，此后每一轮都会重打包，缓存永远打不中。
+  const modelPacking = modelLimit && models.length >= Math.max(1, maxModelTurns)
   if ((!userLimit || users.length <= maxTurns) && !modelPacking) return input
 
   let cut = 0
