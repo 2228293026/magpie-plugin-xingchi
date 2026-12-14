@@ -691,7 +691,7 @@ function itemText(item) {
 }
 
 // 把 Responses 请求体改写成网关能接受的形式。
-function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxModelTurns, stateless = false } = {}) {
+function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxModelTurns } = {}) {
   let body
   try {
     body = JSON.parse(text)
@@ -739,23 +739,9 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
     }
   }
 
-  // 打包过历史就说明这次请求不再沿用上游的会话状态，缓存链必须一起放弃。
-  let packed = false
-  if (historyPacking) {
-    const next = packResponsesHistory(body.input, maxTurns, maxModelTurns)
-    packed = next !== body.input
-    body.input = next
-  }
-
-  // 客户端自己要缓存链（store:true 或带 previous_response_id）时原样保留：强行抹成
-  // 无状态会让每轮都重发全量上下文，上游按账号统计，命中率过低会暂停调度（issue #11）。
-  // 没要缓存链的请求仍按网关兼容方式改写；上游拒绝缓存链时由 stateless 再退回来。
-  const keepsChain = !stateless && !packed && (body.store === true || "previous_response_id" in body)
-  if (!keepsChain) {
-    if ("previous_response_id" in body) delete body.previous_response_id
-    body.store = false
-  }
-
+  if ("previous_response_id" in body) delete body.previous_response_id
+  body.store = false
+  if (historyPacking) body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns)
   return JSON.stringify(body)
 }
 
@@ -2049,7 +2035,6 @@ export const XingchiPlugin = async (input, options) => {
             }
             let uaRetried = false
             let turnRetried = false
-            let chainRetried = false
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
               const sentModels = countResponsesModelTurns(sentHistory)
@@ -2095,14 +2080,12 @@ export const XingchiPlugin = async (input, options) => {
               let clientNotAllowed = inspected.errorCode === "client_not_allowed"
               let outputStarted = false
               let failure = inspected.failure
-              let rawText
               if (replayable && feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
                   (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
                 let error
                 if (canRecover) {
                   error = await readRecoveryJSON(res, signal)
-                  if (error !== undefined) rawText = JSON.stringify(error)
                   clientNotAllowed ||= recoveryFailure(error)?.code === "client_not_allowed"
                   // 无法完整读取/解析的正文不作故障恢复判定；成功响应永远不重试。
                   if (error !== undefined && error?.status !== "completed" && error?.response?.status !== "completed") {
@@ -2111,7 +2094,6 @@ export const XingchiPlugin = async (input, options) => {
                   }
                 } else {
                   const peek = await res.clone().text()
-                  rawText = peek
                   // 两种网关拒绝各重试一次；默认不重试普通上游失败。
                   clientNotAllowed ||= peek.includes("client_not_allowed")
                   try { error = JSON.parse(peek) } catch {}
@@ -2121,15 +2103,6 @@ export const XingchiPlugin = async (input, options) => {
                 if (observeFailure && !outputStarted && !feedback) {
                   await observeFailure(failure ?? recoveryFailure(error, res.ok ? undefined : "error"))
                 }
-              }
-              // 保留了缓存链但网关不认：退回无状态改写重发一次，客户端不受影响。
-              if (replayable && !chainRetried && !outputStarted && !res.ok &&
-                  /previous_response_id|not available for this user/i.test(rawText ?? "")) {
-                chainRetried = true
-                serialized = normalizeResponsesBody(originalText, { ...(await packingOptions()), stateless: true })
-                body = encode(serialized)
-                if (res.body) await res.body.cancel().catch(() => {})
-                continue
               }
               if (canFallbackUa && clientNotAllowed && !outputStarted) {
                 uaRetried = true

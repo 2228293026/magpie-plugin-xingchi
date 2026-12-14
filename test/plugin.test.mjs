@@ -159,65 +159,15 @@ test("每个 UA 预设的第一段都在网关白名单里", () => {
   }
 })
 
-test("客户端要求缓存链时保留 store 与 previous_response_id", () => {
-  const withChain = JSON.parse(
+test("删掉 previous_response_id 并关闭 store", () => {
+  const out = JSON.parse(
     normalizeResponsesBody(
       JSON.stringify({ model: "gpt-5.6", previous_response_id: "resp_1", store: true, input: "hi" }),
-      { historyPacking: false },
     ),
   )
-  expect(withChain.previous_response_id).toBe("resp_1")
-  expect(withChain.store).toBe(true)
-  expect(withChain.input).toBe("hi")
-})
-
-test("没要缓存链的请求仍按无状态改写，stateless 强制退回无状态", () => {
-  const plain = JSON.parse(
-    normalizeResponsesBody(JSON.stringify({ model: "gpt-5.6", input: "hi" }), { historyPacking: false }),
-  )
-  expect(plain).not.toHaveProperty("previous_response_id")
-  expect(plain.store).toBe(false)
-
-  const forced = JSON.parse(
-    normalizeResponsesBody(
-      JSON.stringify({ model: "gpt-5.6", previous_response_id: "resp_1", store: true, input: "hi" }),
-      { historyPacking: false, stateless: true },
-    ),
-  )
-  expect(forced.previous_response_id).toBeUndefined()
-  expect(forced.store).toBe(false)
-})
-
-test("网关不认缓存链时退回无状态重发一次", async () => {
-  const original = globalThis.fetch
-  const sent = []
-  try {
-    globalThis.fetch = async (_url, init) => {
-      const body = JSON.parse(String(init.body))
-      sent.push(body)
-      if (sent.length === 1) {
-        return Response.json(
-          { error: { message: "previous_response_id is not available for this user" } },
-          { status: 400 },
-        )
-      }
-      return Response.json({ status: "completed", output: [] })
-    }
-    const plugin = await XingchiPlugin({ client: {} }, {})
-    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
-    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "gpt-6.3-astra", input: "ping", store: true, previous_response_id: "resp_1" }),
-    })
-    expect(response.status).toBe(200)
-    expect(sent).toHaveLength(2)
-    expect(sent[0].previous_response_id).toBe("resp_1")
-    expect(sent[1].previous_response_id).toBeUndefined()
-    expect(sent[1].store).toBe(false)
-  } finally {
-    globalThis.fetch = original
-  }
+  expect(out.previous_response_id).toBeUndefined()
+  expect(out.store).toBe(false)
+  expect(out.input).toBe("hi")
 })
 
 test("system / developer 消息提升为 instructions", () => {
