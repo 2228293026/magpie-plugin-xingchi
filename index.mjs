@@ -66,7 +66,7 @@ const ALLOWED_UA_TOKENS = new Set([
 // User-Agent 预设使用客户端真实的 token 和版本格式。OpenCode 默认版本须符合
 // 星驰当前要求的 >= 2.0；其余预设可通过 options.userAgent 显式选择。
 const UA_PRESETS = {
-  opencode: "opencode/2.4.5",
+  opencode: "opencode/2.5.0",
   claude: "claude-cli/2.1.327 (external, cli)",
   cline: "Cline/3.0.74",
   cursor: "Cursor/1.0.3",
@@ -123,22 +123,6 @@ function liveModelLimit(id) {
 
 function isClaudeModel(id) {
   return typeof id === "string" && id.startsWith("claude-")
-}
-
-// 星驰对部分旗舰模型按客户端身份单独放行：同一个 gpt-6.3-astra 请求，发
-// opencode/2.4.5 回 403「仅支持最新交互式官方编程客户端…」，换成 Codex CLI 的
-// UA 就返回 200（实测）。这类模型不能用默认 UA，也不能在 403 后退回默认 UA。
-const CODEX_UA = "codex_cli_rs/0.177.4"
-const CODEX_CLIENT_MODELS = new Set(["gpt-6.3-astra"])
-
-function requiresCodexClient(model) {
-  return typeof model === "string" && CODEX_CLIENT_MODELS.has(model.replace(GROUP_MARK, ""))
-}
-
-// 请求该用的客户端身份：Codex 专属模型一律用 Codex CLI，其余沿用原有选择。
-function requestUserAgent(model, current, override) {
-  if (requiresCodexClient(model)) return CODEX_UA
-  return pickUserAgent(current, override)
 }
 
 // 星驰只放行系统提示里带 Claude Code 身份的 Claude 请求（实测：UA 和请求头都不看）。
@@ -707,7 +691,7 @@ function itemText(item) {
 }
 
 // 把 Responses 请求体改写成网关能接受的形式。
-function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxModelTurns } = {}) {
+function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxModelTurns, stateless = false } = {}) {
   let body
   try {
     body = JSON.parse(text)
@@ -720,9 +704,6 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
   if (!("input" in body)) return text
 
   // 网关没有 store 链，previous_response_id 一律被拒。
-  if ("previous_response_id" in body) delete body.previous_response_id
-  body.store = false
-
   // 星驰 GPT Responses 接受 max，但拒绝 ultra；将 ultra 映射到 max。
   // Claude 支持自己的 effort，不套用 GPT 的降级和摘要规则。
   if (!isClaudeModel(body.model) && body.reasoning && typeof body.reasoning === "object") {
@@ -758,7 +739,23 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
     }
   }
 
-  if (historyPacking) body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns)
+  // 打包过历史就说明这次请求不再沿用上游的会话状态，缓存链必须一起放弃。
+  let packed = false
+  if (historyPacking) {
+    const next = packResponsesHistory(body.input, maxTurns, maxModelTurns)
+    packed = next !== body.input
+    body.input = next
+  }
+
+  // 客户端自己要缓存链（store:true 或带 previous_response_id）时原样保留：强行抹成
+  // 无状态会让每轮都重发全量上下文，上游按账号统计，命中率过低会暂停调度（issue #11）。
+  // 没要缓存链的请求仍按网关兼容方式改写；上游拒绝缓存链时由 stateless 再退回来。
+  const keepsChain = !stateless && !packed && (body.store === true || "previous_response_id" in body)
+  if (!keepsChain) {
+    if ("previous_response_id" in body) delete body.previous_response_id
+    body.store = false
+  }
+
   return JSON.stringify(body)
 }
 
@@ -830,7 +827,7 @@ async function probeToolSupport(baseUrl, key, model, ua) {
       headers: {
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
-        "user-agent": requiresCodexClient(model) ? CODEX_UA : ua,
+        "user-agent": ua,
       },
       body: JSON.stringify({
         model,
@@ -1513,8 +1510,6 @@ function emailOf(auth) {
 export const _internal = {
   normalizeResponsesBody,
   pickUserAgent,
-  requestUserAgent,
-  requiresCodexClient,
   resolveUserAgent,
   uaToken,
   probeToolSupport,
@@ -1546,7 +1541,6 @@ export const _internal = {
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
-  CODEX_UA,
 }
 
 export const XingchiPlugin = async (input, options) => {
@@ -1969,7 +1963,6 @@ export const XingchiPlugin = async (input, options) => {
             let replayable = false
             let originalText
             let serialized
-            let requestModel
             let scope
             let modelScope
             let responsesPost = false
@@ -2013,7 +2006,6 @@ export const XingchiPlugin = async (input, options) => {
                 : value => value === text ? sourceBody : new TextEncoder().encode(value)
               try {
                 const parsed = JSON.parse(originalText)
-                requestModel = typeof parsed?.model === "string" ? parsed.model : undefined
                 claudeRequest = isClaudeModel(parsed?.model)
                 if (parsed && typeof parsed === "object" && "input" in parsed) {
                   canPack = Array.isArray(parsed.input) && (parsed.input.filter(item => item?.role === "user").length > 1 ||
@@ -2035,8 +2027,7 @@ export const XingchiPlugin = async (input, options) => {
               body = encode(serialized)
               replayable = true
             }
-            // Codex 专属模型先于普通 UA 选择生效：这类模型只认 Codex 客户端身份。
-            if (!claudeRequest) headers.set("user-agent", requestUserAgent(requestModel, headers.get("user-agent"), userAgent))
+            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
             // fetch 不会像 Authorization 一样自动从跨域重定向移除 x-api-key。
             const redirect = headers.has("x-api-key") ? "manual" : init?.redirect
 
@@ -2058,6 +2049,7 @@ export const XingchiPlugin = async (input, options) => {
             }
             let uaRetried = false
             let turnRetried = false
+            let chainRetried = false
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
               const sentModels = countResponsesModelTurns(sentHistory)
@@ -2078,8 +2070,7 @@ export const XingchiPlugin = async (input, options) => {
                 if (await recover(recoveryTransportFailure(error))) continue
                 throw error
               }
-              const canFallbackUa = !claudeRequest && !requiresCodexClient(requestModel) &&
-                fetched.status === 403 && replayable && !uaRetried &&
+              const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
                 headers.get("user-agent") !== DEFAULT_UA
               const observeFailure = toolScope && !fetched.redirected ? async failure => {
                 if (rejectsToolCalls(failure, fetched.status)) {
@@ -2104,12 +2095,14 @@ export const XingchiPlugin = async (input, options) => {
               let clientNotAllowed = inspected.errorCode === "client_not_allowed"
               let outputStarted = false
               let failure = inspected.failure
+              let rawText
               if (replayable && feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
                   (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
                 let error
                 if (canRecover) {
                   error = await readRecoveryJSON(res, signal)
+                  if (error !== undefined) rawText = JSON.stringify(error)
                   clientNotAllowed ||= recoveryFailure(error)?.code === "client_not_allowed"
                   // 无法完整读取/解析的正文不作故障恢复判定；成功响应永远不重试。
                   if (error !== undefined && error?.status !== "completed" && error?.response?.status !== "completed") {
@@ -2118,6 +2111,7 @@ export const XingchiPlugin = async (input, options) => {
                   }
                 } else {
                   const peek = await res.clone().text()
+                  rawText = peek
                   // 两种网关拒绝各重试一次；默认不重试普通上游失败。
                   clientNotAllowed ||= peek.includes("client_not_allowed")
                   try { error = JSON.parse(peek) } catch {}
@@ -2127,6 +2121,15 @@ export const XingchiPlugin = async (input, options) => {
                 if (observeFailure && !outputStarted && !feedback) {
                   await observeFailure(failure ?? recoveryFailure(error, res.ok ? undefined : "error"))
                 }
+              }
+              // 保留了缓存链但网关不认：退回无状态改写重发一次，客户端不受影响。
+              if (replayable && !chainRetried && !outputStarted && !res.ok &&
+                  /previous_response_id|not available for this user/i.test(rawText ?? "")) {
+                chainRetried = true
+                serialized = normalizeResponsesBody(originalText, { ...(await packingOptions()), stateless: true })
+                body = encode(serialized)
+                if (res.body) await res.body.cancel().catch(() => {})
+                continue
               }
               if (canFallbackUa && clientNotAllowed && !outputStarted) {
                 uaRetried = true

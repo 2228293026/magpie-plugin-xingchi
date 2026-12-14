@@ -13,8 +13,6 @@ import {
 const {
   normalizeResponsesBody,
   pickUserAgent,
-  requestUserAgent,
-  requiresCodexClient,
   resolveUserAgent,
   uaToken,
   probeToolSupport,
@@ -39,47 +37,7 @@ const {
   ensureGroupKeys,
   UA_PRESETS,
   DEFAULT_UA,
-  CODEX_UA,
 } = _internal
-
-test("Codex 专属模型强制使用 Codex 客户端身份", () => {
-  expect(requiresCodexClient("gpt-6.3-astra")).toBe(true)
-  expect(requiresCodexClient("gpt-6.3-astra-g4")).toBe(true)
-  expect(requiresCodexClient("gpt-6.1-sol")).toBe(false)
-  expect(requiresCodexClient(undefined)).toBe(false)
-  expect(requestUserAgent("gpt-6.3-astra", "opencode/2.4.5")).toBe(CODEX_UA)
-  expect(requestUserAgent("gpt-6.3-astra", "opencode/2.4.5", "claude")).toBe(CODEX_UA)
-  expect(requestUserAgent("gpt-6.1-sol", "codex_cli_rs/0.177.4")).toBe("codex_cli_rs/0.177.4")
-  expect(requestUserAgent("gpt-6.1-sol", "Bun/1.4.2")).toBe(DEFAULT_UA)
-})
-
-test("gpt-6.3-astra 请求不带 opencode 身份，其他模型不受影响", async () => {
-  const original = globalThis.fetch
-  const sent = []
-  try {
-    globalThis.fetch = async (input, init) => {
-      const body = JSON.parse(String(init?.body ?? (await new Request(input, init).text())))
-      sent.push({ model: body.model, ua: new Headers(init?.headers).get("user-agent") })
-      return Response.json({ status: "completed", output: [] })
-    }
-    const plugin = await XingchiPlugin({ client: {} }, {})
-    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
-    const send = (model) => loader.fetch("https://api.xingchiapi.com/v1/responses", {
-      method: "POST",
-      headers: { "content-type": "application/json", "user-agent": "opencode/2.4.5" },
-      body: JSON.stringify({ model, input: "ping" }),
-    })
-
-    await send("gpt-6.3-astra")
-    await send("gpt-6.1-sol")
-    expect(sent).toEqual([
-      { model: "gpt-6.3-astra", ua: CODEX_UA },
-      { model: "gpt-6.1-sol", ua: "opencode/2.4.5" },
-    ])
-  } finally {
-    globalThis.fetch = original
-  }
-})
 
 test("uaToken 只取斜杠前的客户端名", () => {
   expect(uaToken("omp/18.22.2")).toBe("omp")
@@ -95,7 +53,7 @@ test("保留受支持的 Codex CLI UA，其余替换成符合最低版本要求�
   expect(pickUserAgent("codex_cli_rs/0.177.4 (Windows; x86_64)")).toBe("codex_cli_rs/0.177.4 (Windows; x86_64)")
   expect(pickUserAgent("Bun/1.4.2")).toBe(DEFAULT_UA)
   expect(pickUserAgent(null)).toBe(DEFAULT_UA)
-  expect(DEFAULT_UA).toBe("opencode/2.4.5")
+  expect(DEFAULT_UA).toBe("opencode/2.5.0")
 })
 
 test("Responses 请求保留 Codex CLI UA 发往星驰", async () => {
@@ -201,15 +159,65 @@ test("每个 UA 预设的第一段都在网关白名单里", () => {
   }
 })
 
-test("删掉 previous_response_id 并关闭 store", () => {
-  const out = JSON.parse(
+test("客户端要求缓存链时保留 store 与 previous_response_id", () => {
+  const withChain = JSON.parse(
     normalizeResponsesBody(
       JSON.stringify({ model: "gpt-5.6", previous_response_id: "resp_1", store: true, input: "hi" }),
+      { historyPacking: false },
     ),
   )
-  expect(out.previous_response_id).toBeUndefined()
-  expect(out.store).toBe(false)
-  expect(out.input).toBe("hi")
+  expect(withChain.previous_response_id).toBe("resp_1")
+  expect(withChain.store).toBe(true)
+  expect(withChain.input).toBe("hi")
+})
+
+test("没要缓存链的请求仍按无状态改写，stateless 强制退回无状态", () => {
+  const plain = JSON.parse(
+    normalizeResponsesBody(JSON.stringify({ model: "gpt-5.6", input: "hi" }), { historyPacking: false }),
+  )
+  expect(plain).not.toHaveProperty("previous_response_id")
+  expect(plain.store).toBe(false)
+
+  const forced = JSON.parse(
+    normalizeResponsesBody(
+      JSON.stringify({ model: "gpt-5.6", previous_response_id: "resp_1", store: true, input: "hi" }),
+      { historyPacking: false, stateless: true },
+    ),
+  )
+  expect(forced.previous_response_id).toBeUndefined()
+  expect(forced.store).toBe(false)
+})
+
+test("网关不认缓存链时退回无状态重发一次", async () => {
+  const original = globalThis.fetch
+  const sent = []
+  try {
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init.body))
+      sent.push(body)
+      if (sent.length === 1) {
+        return Response.json(
+          { error: { message: "previous_response_id is not available for this user" } },
+          { status: 400 },
+        )
+      }
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await XingchiPlugin({ client: {} }, {})
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "ping", store: true, previous_response_id: "resp_1" }),
+    })
+    expect(response.status).toBe(200)
+    expect(sent).toHaveLength(2)
+    expect(sent[0].previous_response_id).toBe("resp_1")
+    expect(sent[1].previous_response_id).toBeUndefined()
+    expect(sent[1].store).toBe(false)
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("system / developer 消息提升为 instructions", () => {

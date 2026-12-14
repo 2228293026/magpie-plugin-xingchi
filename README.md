@@ -256,7 +256,7 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.177.4"
 
 | 预设 | 实际发送的 UA |
 | --- | --- |
-| `opencode`（默认） | `opencode/2.4.5` |
+| `opencode`（默认） | `opencode/2.5.0` |
 | `claude` | `claude-cli/2.1.327 (external, cli)` |
 | `cline` | `Cline/3.0.74` |
 | `cursor` | `Cursor/1.0.3` |
@@ -272,20 +272,27 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.177.4"
 
 - 上游 agent 自带的 UA 若在白名单里就**原样保留**（例如 Claude Code 的
   `claude-cli/2.1.327 (external, cli)` 或 Codex CLI 的 `codex_cli_rs/0.177.4`），网关看到的仍是真实客户端；
-- 否则替换成默认的 `opencode/2.4.5`，满足网关要求的最低版本；
+- 否则替换成默认的 `opencode/2.5.0`，满足网关要求的最低版本；
 - 若选中的 UA 被网关 403 拒绝（`client_not_allowed`），插件自动用默认 UA 重试一次。
 
-#### 只认 Codex 身份的模型
+#### 默认 UA 会被单独拉黑
 
-网关除了通用白名单，还对个别模型单独要求客户端身份。实测同一个 `gpt-6.3-astra`
-请求：发 `opencode/2.4.5`（`Opencode` 本身在白名单里、版本也达标）回
-HTTP 403「仅支持最新交互式官方编程客户端使用…不支持无头批处理及破坏缓存的客户端」；
-只把 UA 换成 Codex CLI 的 `codex_cli_rs/0.177.4`，其余请求体不变，即返回 HTTP 200。
-这解释了同一账号在 Magpie 里 Model test 与其它客户端都失败、换 Codex 就正常。
+白名单和版本号都满足，不等于放行：上游会按具体 UA 字符串拦截。2026-12-14 实测同一个
+`gpt-6.3-astra` 请求，只改 UA：
 
-因此插件对这类模型固定发 `codex_cli_rs/0.177.4`，忽略 `userAgent` 选项和上游 UA，
-也不在 403 后退回 `opencode`。当前清单只有 `gpt-6.3-astra`（含 `-g<组号>` 分组标记）；
-其它 GPT 模型的 403 是 `insufficient dedicated balance for this group` 这类余额问题，与此无关。
+| UA | 结果 |
+| --- | --- |
+| `opencode/2.4.5`（当时的默认值） | 403「仅支持最新交互式官方编程客户端使用…」 |
+| `opencode/2.5.0` | 200 |
+| `deepseek-harness/0.4.4` | 200 |
+| `Cursor/1.0.3` | 200 |
+
+所以默认值不能长期钉在一个版本上：`opencode/2.4.5` 被拦后，所有走默认 UA 的模型请求
+都会 403。当前默认值已提到 `opencode/2.5.0`（见 issue #13 的实测定位）。
+自选 `userAgent` 时请挑一个当前实测可用的新版本，不要沿用旧版本号。
+
+注意：`insufficient dedicated balance for this group` 也是 403，但那是分组专属额度为 0，
+换 UA 无解，与客户端门禁无关。
 
 Claude 模型走 Anthropic Messages。星驰只放行系统提示里带 Claude Code 身份的 Claude 请求
 （实测与 UA、请求头无关），所以发往星驰的 Claude 请求如果没有带，插件会在 Messages 的
@@ -524,7 +531,7 @@ bun test tests/history-reasoning.test.mjs tests/history-reasoning-loader.test.mj
 
 | 选项 | 默认值 | 用途 |
 | --- | --- | --- |
-| `userAgent` | 未设置 | 指定上游客户端 UA。支持 UA 预设名或完整字符串；留空时保留识别到的 Codex / OpenCode UA，其他 UA 回退到 `opencode/2.4.5`。 |
+| `userAgent` | 未设置 | 指定上游客户端 UA。支持 UA 预设名或完整字符串；留空时保留识别到的 Codex / OpenCode UA，其他 UA 回退到 `opencode/2.5.0`。 |
 | `historyPacking` | `true` | 合并较早的可读历史，排除文本归档中的不透明推理密文；无需 Codex 钩子。 |
 | `presetTurnLimits` | `true` | 缺少模型回复预算时，超过 95 个模型条目就尝试提前封装；需要开启 `historyPacking`。 |
 | `codexAutoHandoff` | `false` | 通过下方的 Codex 钩子自动创建续接会话。 |
