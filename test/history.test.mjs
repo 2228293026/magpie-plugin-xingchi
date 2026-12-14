@@ -66,7 +66,7 @@ test("模型预算不拆开未完成工具或近期结果对旧调用的引用",
   expect(packResponsesHistory(referenced, undefined, 3)).toBe(referenced)
 })
 
-test("切点越过最新用户请求时，在归档之前原样重复该请求，归档记录保持完整", () => {
+test("切点越过最新用户请求时，在归档之后重复该请求，归档记录保持完整", () => {
   // 一条用户指令后连续执行很多工具步骤时，切点会落到这条指令之后。
   const input = [{ role: "user", content: [{ type: "input_text", text: "修复入口相位错误并部署 原文" }] }]
   for (let step = 1; step <= 30; step++) {
@@ -75,9 +75,9 @@ test("切点越过最新用户请求时，在归档之前原样重复该请求�
   }
   const before = structuredClone(input)
   const packed = packResponsesHistory(input, undefined, 10)
-  // 模型读完说明就能看到当前任务，不必先读完归档 JSON。
-  expect(packed[0].content[1].text).toBe(CURRENT_REQUEST_HEADER + "修复入口相位错误并部署 原文" + "\n\nArchived history follows.\n")
-  expect(packed[0].content[2].text.startsWith("[")).toBe(true)
+  // 归档在前、这条请求在后：它每轮都会变，放前面会让上游前缀缓存在第二段就断掉。
+  expect(packed[0].content[1].text.startsWith("[")).toBe(true)
+  expect(packed[0].content.at(-1).text).toBe(CURRENT_REQUEST_HEADER + "修复入口相位错误并部署 原文" + "\n\nArchived history follows.\n")
   expect(countResponsesModelTurns(packed)).toBeLessThanOrEqual(10)
   // 用户轮次数量不变：重复的请求只是归档容器里的一段文字。
   expect(packed.filter(item => item.role === "user").length).toBe(1)
@@ -86,7 +86,7 @@ test("切点越过最新用户请求时，在归档之前原样重复该请求�
   expect([...archivedItems(packed), ...packed.slice(1)]).toEqual(before)
   // 重新打包时认出重复段，不把它当作历史，也不重复嵌套。
   const again = packResponsesHistory(packed, undefined, 4)
-  expect(again[0].content[1].text).toBe(CURRENT_REQUEST_HEADER + "修复入口相位错误并部署 原文" + "\n\nArchived history follows.\n")
+  expect(again[0].content.at(-1).text).toBe(CURRENT_REQUEST_HEADER + "修复入口相位错误并部署 原文" + "\n\nArchived history follows.\n")
   expect(countResponsesModelTurns(again)).toBeLessThanOrEqual(4)
   expect([...archivedItems(again), ...again.slice(1)]).toEqual(before)
   // 最新用户请求仍在原生部分时不重复。
@@ -109,7 +109,7 @@ test("切点越过最新用户请求时，在归档之前原样重复该请求�
     if (step === 30) notices.push({ role: "user", content: [{ type: "input_text", text: '<background-result kind="shell" id="sh_1" state="completed" command="dotnet run">ok</background-result>' }] })
   }
   const withNotice = packResponsesHistory(notices, undefined, 10)
-  expect(withNotice[0].content[1].text).toBe(CURRENT_REQUEST_HEADER + "修复入口相位错误并部署 原文" + "\n\nArchived history follows.\n")
+  expect(withNotice[0].content.at(-1).text).toBe(CURRENT_REQUEST_HEADER + "修复入口相位错误并部署 原文" + "\n\nArchived history follows.\n")
   expect(countResponsesModelTurns(withNotice)).toBeLessThanOrEqual(10)
   expect([...archivedItems(withNotice), ...withNotice.slice(1)]).toEqual(notices)
 })

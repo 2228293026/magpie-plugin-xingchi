@@ -51,16 +51,19 @@ function unpackArchive(item) {
   const content = item?.content
   if (item?.role !== "user" || !Array.isArray(content) ||
     ![HISTORY_HEADER, PREVIOUS_HISTORY_HEADER, LEGACY_HISTORY_HEADER].includes(content[0]?.text)) return null
-  // 可选的第二段是重复的最新用户请求，之后才是 JSON 归档。
+  // 重复的最新用户请求：旧格式排在归档之前，新格式排在归档与附件之后（它每轮都变，
+  // 放前面会让上游前缀缓存在第二段就断掉）。
+  const isRequestPart = part => typeof part?.text === "string" &&
+    part.text.startsWith(CURRENT_REQUEST_HEADER) && part.text.endsWith(CURRENT_REQUEST_MARK)
   let json = 1
-  if (typeof content[1]?.text === "string" && content[1].text.startsWith(CURRENT_REQUEST_HEADER) &&
-    content[1].text.endsWith(CURRENT_REQUEST_MARK)) json = 2
-  if (content[json]?.type !== "input_text" || (content.length - json - 1) % 2) return null
+  if (isRequestPart(content[1])) json = 2
+  const tail = json === 1 && isRequestPart(content[content.length - 1]) ? 1 : 0
+  if (content[json]?.type !== "input_text" || (content.length - json - 1 - tail) % 2) return null
   try {
     const archived = JSON.parse(content[json].text)
     if (!Array.isArray(archived)) return null
     const attachments = []
-    for (let index = json + 1; index < content.length; index += 2) {
+    for (let index = json + 1; index < content.length - tail; index += 2) {
       if (content[index]?.text !== `Archived attachment ${attachments.length + 1}:`) return null
       attachments.push(content[index + 1])
     }
@@ -152,9 +155,21 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns) {
     if (users.length > recentTurns) cut = users[users.length - recentTurns]
   }
   if (modelPacking) {
-    // 学到的上限是网关拒绝时的轮数，保留数量要留出余量，否则每个请求都贴着拒绝线。
-    const keep = maxModelTurns > 0 ? Math.max(1, maxModelTurns - MODEL_TURN_MARGIN) : 0
-    const modelCut = keep > 0 ? models[models.length - keep]
+    // 学到的上限是网关拒绝时的轮数，保留数量要留出余量。
+    // 归档边界按 quantum 对齐：连续 quantum 轮落在同一个边界上，归档字节不变，
+    // 上游前缀缓存才能命中；只有跨过对齐位置时才整体前移一次。
+    // 客户端每轮重发的是原始历史，所以边界必须只由轮数推算，不能依赖上一轮的封装。
+    const quantum = MODEL_TURN_MARGIN
+    const keep = maxModelTurns > 0 ? Math.max(1, maxModelTurns - quantum) : 0
+    const exactModels = keep > 0 ? Math.max(0, models.length - keep) : models.length
+    // 对齐后的边界不能把剩余条数顶到上限之上，否则这次打包等于没做。
+    const alignedModels = quantum > 0 ? Math.floor(exactModels / quantum) * quantum : exactModels
+    const archivedModels = alignedModels > 0 && models.length - alignedModels <= maxModelTurns
+      ? alignedModels
+      : exactModels
+    // 零预算时保留最新的用户请求（它还没被模型处理过），其余全部归档。
+    const modelCut = keep > 0
+      ? (archivedModels > 0 ? models[archivedModels] ?? input.length : models[models.length - keep])
       : users.at(-1) > models.at(-1) ? users.at(-1) : input.length
     cut = Math.max(cut, modelCut)
     // Keep reasoning and parallel calls from the same response together, including encrypted reasoning.
@@ -205,14 +220,16 @@ export function packResponsesHistory(input, maxTurns, maxModelTurns) {
     },
   ]
   // 切点越过最新用户请求时，该请求只存在于归档 JSON 之中，原生部分会直接以工具记录开头。
-  // 在归档之前原样重复这条请求，模型不必读完归档就能看到当前任务；记录本身仍留在归档里，
-  // 归档与原生部分拼起来仍是完整历史，用户轮次数量不变。
-  const request = latestArchivedRequest(input, cut)
-  if (request) content.push({ type: "input_text", text: request })
+  // 这条请求每轮都会变，必须排在稳定内容之后：上游按前缀匹配缓存，把它放在归档之前
+  // 会让第二个 content 就与上一轮不同，归档再稳定也命中不了（issue #16）。
   content.push({ type: "input_text", text: JSON.stringify(archived) })
   for (let index = 0; index < attachments.length; index++) {
     content.push({ type: "input_text", text: `Archived attachment ${index + 1}:` }, attachments[index])
   }
+  // 原样重复这条请求，模型不必读完归档就能看到当前任务；记录本身仍留在归档里，
+  // 归档与原生部分拼起来仍是完整历史，用户轮次数量不变。
+  const request = latestArchivedRequest(input, cut)
+  if (request) content.push({ type: "input_text", text: request })
   return [{ role: "user", content }, ...input.slice(cut)]
 }
 
