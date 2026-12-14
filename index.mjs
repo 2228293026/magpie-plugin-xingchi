@@ -674,6 +674,46 @@ function pickUserAgent(current, override) {
   return DEFAULT_UA
 }
 
+// 站点把「身份不匹配 / 版本不可识别 / 缺引擎指纹」统一成一句中文，正文里不再有
+// client_not_allowed，只认那个字段会漏掉该换身份重试的情况。
+const CLIENT_REJECTION_MARKERS = [
+  "client_not_allowed",
+  "仅支持最新交互式官方编程客户端",
+  "编程客户端使用",
+  "missing_engine_fingerprint",
+  "codex_cli_only",
+]
+
+function looksLikeClientRejection(text) {
+  const value = String(text ?? "")
+  if (!value) return false
+  return CLIENT_REJECTION_MARKERS.some((marker) => value.includes(marker))
+}
+
+// 插件的 fetch 是宿主 RPC 转发，连接级失败会被折成一句 reqwest 措辞
+// （error sending request → connection error → connection reset）回给脚本，
+// error.code 不一定落在 recovery.mjs 的连接错误集合里，所以正文也认一遍。
+// 这类失败发生在响应头之前，客户端一个字节都没收到，重发是安全的。
+const TRANSPORT_FAILURE_MARKERS = [
+  "connection reset",
+  "connection closed",
+  "connection error",
+  "socket hang up",
+  "broken pipe",
+  "econnreset",
+  "econnaborted",
+  "sendrequest",
+]
+
+function transportFailure(error) {
+  if (["AbortError", "TimeoutError"].includes(error?.name)) return undefined
+  const known = recoveryTransportFailure(error)
+  if (known) return known
+  const text = `${error?.cause?.code ?? ""} ${error?.code ?? ""} ${error?.message ?? ""}`.toLowerCase()
+  if (!TRANSPORT_FAILURE_MARKERS.some((marker) => text.includes(marker))) return undefined
+  return { code: "upstream_unavailable", message: text.trim().slice(0, 160) }
+}
+
 function itemText(item) {
   const content = item?.content
   if (typeof content === "string") return content
@@ -2034,6 +2074,7 @@ export const XingchiPlugin = async (input, options) => {
               return true
             }
             let uaRetried = false
+            let transportRetried = false
             let turnRetried = false
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
@@ -2052,7 +2093,16 @@ export const XingchiPlugin = async (input, options) => {
                 if (canRecover) signal?.throwIfAborted()
                 fetched = await fetch(input, { ...init, headers, body, redirect })
               } catch (error) {
-                if (await recover(recoveryTransportFailure(error))) continue
+                const failure = transportFailure(error)
+                if (await recover(failure)) continue
+                // upstreamRecovery 关着时也给连接级失败一次机会：响应头之前就断了，
+                // 上游通常还没开始生成，重发不会重复计费；只补一次，不放大问题。
+                if (failure && !transportRetried && replayable && credentialAllowed &&
+                    recoveryRequestAllowed(input, init, baseUrl, serialized) && !signal?.aborted) {
+                  transportRetried = true
+                  await waitForRecovery(1200, signal)
+                  continue
+                }
                 throw error
               }
               const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
@@ -2087,6 +2137,7 @@ export const XingchiPlugin = async (input, options) => {
                 if (canRecover) {
                   error = await readRecoveryJSON(res, signal)
                   clientNotAllowed ||= recoveryFailure(error)?.code === "client_not_allowed"
+                  if (error !== undefined) clientNotAllowed ||= looksLikeClientRejection(JSON.stringify(error))
                   // 无法完整读取/解析的正文不作故障恢复判定；成功响应永远不重试。
                   if (error !== undefined && error?.status !== "completed" && error?.response?.status !== "completed") {
                     failure = recoveryFailure(error, res.ok ? undefined : "error")
@@ -2095,7 +2146,7 @@ export const XingchiPlugin = async (input, options) => {
                 } else {
                   const peek = await res.clone().text()
                   // 两种网关拒绝各重试一次；默认不重试普通上游失败。
-                  clientNotAllowed ||= peek.includes("client_not_allowed")
+                  clientNotAllowed ||= looksLikeClientRejection(peek)
                   try { error = JSON.parse(peek) } catch {}
                 }
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
