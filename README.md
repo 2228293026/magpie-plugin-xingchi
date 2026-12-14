@@ -321,7 +321,10 @@ Claude 的 `max` 不套用 GPT 的 `xhigh` 降级规则。
 | `store: true` 无链可用 | 强制 `store: false`，每轮全量回放上下文 |
 | `input` 数组里的 `system` / `developer` 角色被丢弃；只发这些角色时上游报 `One of "input" or "previous_response_id" … must be provided` | 提升为 `instructions`；若 input 里只剩 system，则降级成一条 user 消息 |
 
-`chat/completions` 形态的请求体（含 `messages`）原样放行。
+**GPT 请求要区分两个入口**（[issue #19](https://github.com/2228293026/magpie-plugin-xingchi/issues/19)）：
+
+- **直连星驰**：选择 OpenAI Responses，基础地址填 `https://api.xingchiapi.com/v1`，由客户端调用 `/responses`。星驰已停用 `/v1/chat/completions`。参见 [OMP 示例](examples/omp-models.yml) 的 `api: openai-responses`。
+- **经 Magpie**：基础地址填 Magpie 的网关地址（本机默认 `http://127.0.0.1:3425/v1`），选择插件列出的 `xingchi/<模型 ID>`。插件将 GPT 模型声明为 `@ai-sdk/openai`，由 Magpie 把本地 Chat 请求转换为 Responses。只支持 Chat 的客户端也可以走这个入口。
 
 #### 上游故障恢复（可选，默认关闭）
 
@@ -633,11 +636,10 @@ Magpie 配置目录下的 `xingchi-tool-probes.json` 只保存网关、实际分
 
 ### 5. 其他已验证事实
 
-- 工具调用：Responses 的 `function_call` / `function_call_output` 与 chat 的
-  `tool_calls` / `tool` 角色都正常；`strict: true` 也被接受。
-- 推理：`reasoning.effort`（Responses）与 `reasoning_effort`（chat）接受
+- 工具调用：Responses 使用 `function_call` / `function_call_output`，支持 `strict: true`。
+- 推理：Responses 的 `reasoning.effort` 接受
   `minimal / low / medium / high / xhigh / max`。
-- 流式：Responses 返回标准 `response.*` SSE 事件；chat 返回标准 `chat.completion.chunk`。
+- 流式：Responses 返回标准 `response.*` SSE 事件。
 - 限流：`Upstream rate limit exceeded`、`Service temporarily unavailable`
   是上游账号的配额与抖动，与协议无关；换个模型或过一会儿就好。
 - 上下文：实测 gpt-5.6 接受 600k+ token 的输入（网关不截断）。
@@ -762,6 +764,7 @@ magpie usage --csv --provider xingchi --last 2h
 | `OK` | 正常 | — |
 | `UPSTREAM_REQUEST_FAILED` + `first_response_ms` 很大 | 上游在出首字节前就挂了（常是 503），本轮不计费 | 打开 `upstreamRecovery`（见下）；频繁出现说明上游拥塞，换账号或分组 |
 | `CONNECTION_RESET`、`CLIENT_DISCONNECTED` | 连接被重置 / 客户端自己断开 | v0.5.3 起连接级失败会在响应头之前自动重发一次；客户端断开不重发 |
+| `400` + `chat_completions_disabled` | 请求到达了星驰已停用的 Chat 接口，不能据此判定密钥无效 | [核对入口和协议](#2-responses-协议)。经 Magpie 时用 `magpie model apis xingchi` 检查；若只有 Responses 一个接口，保留 `auto` 即可 |
 | `403` + `insufficient dedicated balance for this group` | 该分组专属额度为 0 | 不是客户端问题，充值或换分组 |
 | `403` + `仅支持最新交互式官方编程客户端` | 客户端身份或交互模式被拒 | 普通模型先用真实且受支持的 UA；`gpt-6.3-astra` 已固定使用 Codex 身份。明确提示无头/身份缓存时，需满足网关的交互客户端限制，不能靠改 UA 解决 |
 | `404 MODEL_NOT_SUPPORTED_BY_GROUP`、`502 ACCOUNT_MODEL_UNAVAILABLE` | 清单里有、你这个分组不提供该模型 | 换有该模型的分组，或用别的模型 |
