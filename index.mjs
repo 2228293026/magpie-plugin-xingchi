@@ -80,8 +80,7 @@ const UA_PRESETS = {
 
 const DEFAULT_UA_KEY = "opencode"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
-const CODEX_UA = "codex_cli_rs/0.177.4"
-const CODEX_CLIENT_MODELS = new Set(["gpt-6.3-astra"])
+const CODEX_UA = "codex_cli_rs/0.178.0"
 
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
 // context/output 取上游模型目录（https://models.dev/api.json，2026-11-20）中的总上下文/输出值。
@@ -680,11 +679,24 @@ function pickUserAgent(current, override) {
 
 function requiresCodexClient(model) {
   const id = String(model ?? "").trim().replace(/^xingchi\//i, "").replace(GROUP_MARK, "").toLowerCase()
-  return CODEX_CLIENT_MODELS.has(id)
+  return id.startsWith("gpt-") || id.startsWith("codex-")
+}
+
+function hasCurrentCodexUserAgent(userAgent) {
+  const versionPattern = /^codex_cli_rs\/(\d+)\.(\d+)\.(\d+)/i
+  const current = String(userAgent ?? "").match(versionPattern)
+  const minimum = CODEX_UA.match(versionPattern)
+  if (!current) return false
+  for (let index = 1; index < current.length; index++) {
+    const difference = Number(current[index]) - Number(minimum[index])
+    if (difference !== 0) return difference > 0
+  }
+  return true
 }
 
 function requestUserAgent(model, current, override) {
-  return requiresCodexClient(model) ? CODEX_UA : pickUserAgent(current, override)
+  if (!requiresCodexClient(model)) return pickUserAgent(current, override)
+  return hasCurrentCodexUserAgent(current) ? current : CODEX_UA
 }
 
 // 插件的 fetch 是宿主 RPC 转发，连接级失败会被折成一句 reqwest 措辞
@@ -1565,7 +1577,6 @@ export const _internal = {
   UA_PRESETS,
   DEFAULT_UA,
   CODEX_UA,
-  CODEX_CLIENT_MODELS,
   requiresCodexClient,
   requestUserAgent,
 }

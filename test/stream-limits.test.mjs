@@ -328,7 +328,7 @@ test("HTTP 400 SSE 无可用轮数时不等待 EOF，失败帧保持完整", asy
   })
 })
 
-test("关闭封装时，明确的 HTTP 403 SSE UA 拒绝仍能回退一次", async () => {
+test("GPT 模型的 HTTP 403 SSE 客户端拒绝保留 Codex 身份", async () => {
   const uas = []
   await withFetch((_body, init) => {
     uas.push(new Headers(init.headers).get("user-agent"))
@@ -336,14 +336,14 @@ test("关闭封装时，明确的 HTTP 403 SSE UA 拒绝仍能回退一次", asy
       : response(completed)
   }, async () => {
     const loader = await client({ historyPacking: false, userAgent: "claude" })
-    expect(await (await send(loader, 2)).text()).toBe(completed)
-    expect(uas).toHaveLength(2)
-    expect(uas[0]).toStartWith("claude-cli/")
-    expect(uas[1]).toStartWith("opencode/")
+    const result = await send(loader, 2)
+    expect(result.status).toBe(403)
+    expect(await result.text()).toContain("client_not_allowed")
+    expect(uas).toEqual(["codex_cli_rs/0.178.0"])
   })
 })
 
-test("SSE 403 只有拒绝文案、没有错误码时仍能回退一次", async () => {
+test("GPT 模型的 SSE 403 拒绝文案不会触发其他客户端回退", async () => {
   const uas = []
   const denied = event("error", { error: { message: "本站 OpenAI 模型仅支持最新交互式官方编程客户端使用" } })
   await withFetch((_body, init) => {
@@ -351,10 +351,10 @@ test("SSE 403 只有拒绝文案、没有错误码时仍能回退一次", async 
     return uas.length === 1 ? response(denied, 403) : response(completed)
   }, async () => {
     const loader = await client({ historyPacking: false, userAgent: "claude" })
-    expect(await (await send(loader, 2)).text()).toBe(completed)
-    expect(uas).toHaveLength(2)
-    expect(uas[0]).toStartWith("claude-cli/")
-    expect(uas[1]).toStartWith("opencode/")
+    const result = await send(loader, 2)
+    expect(result.status).toBe(403)
+    expect(await result.text()).toContain("仅支持最新交互式官方编程客户端")
+    expect(uas).toEqual(["codex_cli_rs/0.178.0"])
   })
 })
 
@@ -372,7 +372,7 @@ test("SSE 403 明确拒绝无头批处理时不切换客户端身份", async () 
     const result = await send(loader, 2)
     expect(result.status).toBe(403)
     expect(await result.text()).toBe(denied)
-    expect(uas).toEqual(["claude-cli/2.1.327 (external, cli)"])
+    expect(uas).toEqual(["codex_cli_rs/0.178.0"])
   })
 })
 
