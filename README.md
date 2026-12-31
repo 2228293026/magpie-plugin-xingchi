@@ -302,6 +302,18 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"codex_cli_rs/0.178.0"
 注意：`insufficient dedicated balance for this group` 也是 403，但那是分组专属额度为 0，
 换 UA 无解，与客户端门禁无关。
 
+#### TLS 客户端指纹
+
+2026-12-31 起，Bun 1.5 原生 `fetch` 的 TLS 指纹会被星驰 Responses 接口以
+`403 client_tls_fingerprint_mismatch` 拒绝，同一请求用 Node 原生 `fetch` 可以通过。
+插件在 Bun 宿主下把实际 Responses 转发交给本机 Node 子进程执行，保留 agent 请求头
+（不转发 `x-magpie-*` 内部头）、流式 SSE、取消信号和重试逻辑；面板、签到、抽奖等其他请求不变。请确保 `PATH` 中有 `node`，或通过
+`XINGCHI_NODE` 指定路径；找不到 Node 时回退宿主 `fetch`。
+
+星驰还会检查 GPT 请求 `instructions` / system 文本里的非官方客户端身份。插件现在对所有
+GPT/Codex 请求统一丢弃原 agent 的 system/developer 文本和 `instructions`，改用内置的
+Codex system prompt；用户、assistant 和工具消息保持不变，Claude 请求不受影响。
+
 Claude 模型走 Anthropic Messages。星驰只放行系统提示里带 Claude Code 身份的 Claude 请求
 （实测与 UA、请求头无关），所以发往星驰的 Claude 请求如果没有带，插件会在 Messages 的
 `system` 或 Responses 的 `instructions` 最前面补上 `You are Claude Code, Anthropic's official CLI for Claude.`；

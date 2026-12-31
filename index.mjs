@@ -27,6 +27,8 @@ import { dirname, join as joinPath } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { openBrowserSession, browserUnavailableMessage } from "./browser.mjs"
+import { createNodeFetch, findNode } from "./node-transport.mjs"
+import { CODEX_SYSTEM_PROMPT } from "./codex-prompt.mjs"
 import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
@@ -764,19 +766,27 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
     body.reasoning = next
   }
 
+  const codexModel = requiresCodexClient(body.model)
   if (Array.isArray(body.input)) {
     const kept = []
     const systemParts = []
+    let removedSystem = false
     for (const item of body.input) {
       const role = item && typeof item === "object" ? item.role : undefined
       if (role === "system" || role === "developer") {
-        const t = itemText(item)
-        if (t) systemParts.push(t)
+        removedSystem = true
+        if (!codexModel) {
+          const t = itemText(item)
+          if (t) systemParts.push(t)
+        }
         continue
       }
       kept.push(item)
     }
-    if (systemParts.length) {
+    if (codexModel && removedSystem) {
+      // GPT/Codex 请求丢弃原 agent 的 system/developer 文本，只保留对话内容。
+      body.input = kept.length ? kept : [{ role: "user", content: [{ type: "input_text", text: "Continue." }] }]
+    } else if (!codexModel && systemParts.length) {
       if (kept.length) {
         body.input = kept
         body.instructions = [body.instructions, ...systemParts].filter(Boolean).join("\n\n")
@@ -788,6 +798,8 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
     }
   }
 
+  // GTP/Codex 上游只接受官方 Codex 客户端 prompt；统一丢弃原工具 system prompt。
+  if (codexModel) body.instructions = CODEX_SYSTEM_PROMPT
   if ("previous_response_id" in body) delete body.previous_response_id
   body.store = false
   if (historyPacking) body.input = packResponsesHistory(body.input, maxTurns, maxModelTurns, repackQuantum)
@@ -1590,6 +1602,11 @@ export const XingchiPlugin = async (input, options) => {
   // Responses 可选预设 UA；Claude 请求沿用真实客户端发送的 UA。
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
+  // Magpie runs plugins on Bun. Its wrapped fetch keeps Bun fetch.preconnect;
+  // test mocks do not, so tests keep using globalThis.fetch.
+  const hostFetch = globalThis.fetch
+  const nodePath = process.versions?.bun && typeof hostFetch?.preconnect === "function" ? findNode() : ""
+  const nodeFetch = nodePath ? createNodeFetch(nodePath) : undefined
   // 预设只用于冷启动。packResponsesHistory 按 repackQuantum 留出余量并对齐归档边界。
   const presetModelTurns = options?.presetTurnLimits === false ? undefined : 100
   const repackQuantum = Number.isSafeInteger(options?.repackQuantum) && options.repackQuantum > 0
@@ -2100,6 +2117,11 @@ export const XingchiPlugin = async (input, options) => {
               await waitForRecovery(plan.delay, signal)
               return true
             }
+            // Magpie's wrapped fetch removes its internal headers before an
+            // upstream call. The Node transport bypasses that wrapper.
+            for (const name of [...headers.keys()]) {
+              if (name.startsWith("x-magpie-")) headers.delete(name)
+            }
             let uaRetried = false
             let transportRetried = false
             let turnRetried = false
@@ -2118,7 +2140,11 @@ export const XingchiPlugin = async (input, options) => {
               let fetched
               try {
                 if (canRecover) signal?.throwIfAborted()
-                fetched = await fetch(input, { ...init, headers, body, redirect })
+                const forward = { ...init, headers, body, redirect }
+                const useNode = nodeFetch && globalThis.fetch === hostFetch && credentialAllowed &&
+                  isResponsesPost(input, init, baseUrl) &&
+                  (body == null || typeof body === "string" || ArrayBuffer.isView(body) || body instanceof ArrayBuffer)
+                fetched = useNode ? await nodeFetch(input, forward) : await fetch(input, forward)
               } catch (error) {
                 const failure = transportFailure(error)
                 if (await recover(failure)) continue

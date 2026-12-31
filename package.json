@@ -11,6 +11,8 @@
     "turn-limits.mjs",
     "stream-limits.mjs",
     "recovery.mjs",
+    "node-transport.mjs",
+    "codex-prompt.mjs",
     "scripts/codex-handoff.mjs",
     "examples/codex-handoff.hooks.json",
     "README.md",

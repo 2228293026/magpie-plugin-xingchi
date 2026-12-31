@@ -3,6 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative } from "node:path"
 import { XingchiPlugin, _internal } from "../index.mjs"
+import { CODEX_SYSTEM_PROMPT } from "../codex-prompt.mjs"
 import { CURRENT_REQUEST_HEADER, packResponsesHistory } from "../history.mjs"
 import { createTurnLimitCache, turnLimitScope, TURN_LIMIT_TTL_MS } from "../turn-limits.mjs"
 
@@ -98,7 +99,7 @@ test("第一次超限学习上限并重试，下一次直接按已知上限封�
     expect(sent.map(body => userCount(body.input))).toEqual([21, 16])
     expect(reconstruct(sent[1].input)).toEqual(input)
     expect(input).toEqual(before)
-    expect(sent[1].instructions).toBe("original")
+    expect(sent[1].instructions).toBe(CODEX_SYSTEM_PROMPT)
     expect(sent[1].store).toBe(false)
     expect(sent[1].previous_response_id).toBeUndefined()
     expect((await send(client, input)).status).toBe(200)
