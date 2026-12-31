@@ -3,6 +3,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { _internal, XingchiPlugin } from "../index.mjs"
+import { CODEX_SYSTEM_PROMPT } from "../codex-prompt.mjs"
 import {
   browserArgs,
   browserProfileDir,
@@ -137,6 +138,68 @@ test.each([
       authorization: `Bearer ${metadata.metadata ? "group-key" : "primary-key"}`,
       model: expectedModel,
     }])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("出站请求不把 Magpie 内部头泄漏给上游", async () => {
+  const original = globalThis.fetch
+  let sent
+  try {
+    globalThis.fetch = async (_input, init) => {
+      sent = new Headers(init.headers)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await XingchiPlugin({}, {})
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-magpie-caller-agent": "codex",
+        "x-magpie-session": "session",
+        "x-agent-custom": "kept",
+      },
+      body: JSON.stringify({ model: "gpt-6.1-sol", input: "ping" }),
+    })
+    expect(sent.has("x-magpie-caller-agent")).toBe(false)
+    expect(sent.has("x-magpie-session")).toBe(false)
+    expect(sent.get("x-agent-custom")).toBe("kept")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("GPT 请求默认丢弃原 system prompt，改用内置 Codex system prompt", async () => {
+  const original = globalThis.fetch
+  let sent
+  try {
+    globalThis.fetch = async (_input, init) => {
+      sent = JSON.parse(init.body)
+      return Response.json({ status: "completed", output: [] })
+    }
+    const plugin = await XingchiPlugin({}, { historyPacking: false })
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: "fixture-key" }))
+    const send = model => loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model,
+        instructions: "You are a coding assistant running inside pi, a coding agent harness. Help users with software tasks.",
+        input: [
+          { role: "system", content: "You are OpenCode. Be concise." },
+          { role: "user", content: "Keep the phrase running inside pi untouched." },
+        ],
+      }),
+    })
+    await send("gpt-6.1-sol")
+    expect(sent.instructions).toBe(CODEX_SYSTEM_PROMPT)
+    expect(sent.instructions).not.toContain("running inside pi")
+    expect(sent.input[0].content).toBe("Keep the phrase running inside pi untouched.")
+    await send("claude-opus-5-5")
+    expect(sent.instructions).not.toBe(CODEX_SYSTEM_PROMPT)
+    expect(sent.instructions).toContain("You are Claude Code")
   } finally {
     globalThis.fetch = original
   }
@@ -312,29 +375,26 @@ test("删掉 previous_response_id 并关闭 store", () => {
   expect(out.input).toBe("hi")
 })
 
-test("system / developer 消息提升为 instructions", () => {
-  const out = JSON.parse(
-    normalizeResponsesBody(
-      JSON.stringify({
-        model: "gpt-5.6",
-        input: [
-          { role: "system", content: [{ type: "input_text", text: "sys" }] },
-          { role: "developer", content: "dev" },
-          { role: "user", content: [{ type: "input_text", text: "hi" }] },
-        ],
-      }),
-    ),
-  )
-  expect(out.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "hi" }] }])
-  expect(out.instructions).toBe("sys\n\ndev")
+test("GPT 丢弃 system / developer 消息并使用 Codex instructions；Claude 仍提升为 instructions", () => {
+  const input = [
+    { role: "system", content: [{ type: "input_text", text: "sys" }] },
+    { role: "developer", content: "dev" },
+    { role: "user", content: [{ type: "input_text", text: "hi" }] },
+  ]
+  const gpt = JSON.parse(normalizeResponsesBody(JSON.stringify({ model: "gpt-5.6", input })))
+  expect(gpt.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "hi" }] }])
+  expect(gpt.instructions).toBe(CODEX_SYSTEM_PROMPT)
+  const claude = JSON.parse(normalizeResponsesBody(JSON.stringify({ model: "claude-opus-5-5", input })))
+  expect(claude.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "hi" }] }])
+  expect(claude.instructions).toBe("sys\n\ndev")
 })
 
-test("只有 system 消息时降级成 user 消息", () => {
+test("GPT 只有 system 消息时丢弃原提示并保留可用 user input", () => {
   const out = JSON.parse(
     normalizeResponsesBody(JSON.stringify({ model: "gpt-5.6", input: [{ role: "system", content: "only" }] })),
   )
-  expect(out.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "only" }] }])
-  expect(out.instructions).toBeUndefined()
+  expect(out.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "Continue." }] }])
+  expect(out.instructions).toBe(CODEX_SYSTEM_PROMPT)
 })
 
 test("非法 JSON 原样返回", () => {
@@ -2173,7 +2233,7 @@ test.each(["URL", "Request"])("Claude 请求补上 Claude Code 身份后再发�
     ["/v1/messages", { model: "claude-opus-5", messages: [], system: native }, { system: native }],
     ["/v1/responses", { model: "claude-opus-5", input: "ping" }, { instructions: identity }],
     ["/v1/responses", { model: "claude-opus-5", input: "ping", instructions: "Be brief." }, { instructions: `${identity}\n\nBe brief.` }],
-    ["/v1/responses", { model: "gpt-6.1-sol", input: "ping" }, { instructions: undefined }],
+    ["/v1/responses", { model: "gpt-6.1-sol", input: "ping" }, { instructions: CODEX_SYSTEM_PROMPT }],
   ]
   const seen = []
   try {
